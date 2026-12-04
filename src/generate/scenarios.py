@@ -16,6 +16,7 @@ Ground-truth rows have one row per entity involved in a scenario instance:
 import math
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -65,6 +66,14 @@ SPLIT_PAYMENTS_PER_INSTANCE_PROBABILITIES: tuple[float, ...] = (0.5, 0.3, 0.2)
 MIN_SPLIT_FRACTION_OF_LIMIT = 0.80
 # All payments of one instance fall within this many business days of the first.
 MAX_SPLIT_WINDOW_BUSINESS_DAYS = 5
+
+THREE_WAY_MISMATCH = "three_way_mismatch"
+INVOICE_EXCEEDS_PO = "invoice_exceeds_po"
+PAYMENT_DIFFERS_FROM_INVOICE = "payment_differs_from_invoice"
+# Invoice amount as a multiple of the PO's approved amount (over-billing).
+INVOICE_OVER_PO_FACTOR_RANGE: tuple[float, float] = (1.05, 1.50)
+# Payment amount as a multiple of the invoice amount (over-payment).
+PAYMENT_OVER_INVOICE_FACTOR_RANGE: tuple[float, float] = (1.02, 1.25)
 
 INVOICE_NUMBER_PATTERN = re.compile(r"([A-Z]+)-(\d+)")
 
@@ -260,11 +269,15 @@ def _split_amount_range_paise(limit: Decimal) -> tuple[int, int]:
     return lowest, highest
 
 
-def _next_invoice_numbers(invoices: pd.DataFrame, vendor_ids: list[str]) -> dict[str, str]:
-    """Next invoice number in each vendor's own numbering, e.g. ``OKS-002167``."""
-    next_numbers = {}
-    for vendor_id in vendor_ids:
-        numbers = invoices.loc[invoices["vendor_id"] == vendor_id, "invoice_number"]
+class _InvoiceNumbering:
+    """Hands out the next number in each vendor's own invoice sequence, e.g. ``OKS-002167``."""
+
+    def __init__(self, invoices: pd.DataFrame) -> None:
+        self._invoices = invoices
+        self._next: dict[str, tuple[str, int, int]] = {}
+
+    def _start(self, vendor_id: str) -> tuple[str, int, int]:
+        numbers = self._invoices.loc[self._invoices["vendor_id"] == vendor_id, "invoice_number"]
         matches = [INVOICE_NUMBER_PATTERN.fullmatch(number) for number in numbers]
         if not matches or any(match is None for match in matches):
             raise ValueError(
@@ -275,8 +288,99 @@ def _next_invoice_numbers(invoices: pd.DataFrame, vendor_ids: list[str]) -> dict
             raise ValueError(f"vendor {vendor_id} uses several invoice codes: {sorted(codes)}")
         width = len(matches[0].group(2))
         highest = max(int(match.group(2)) for match in matches)
-        next_numbers[vendor_id] = f"{codes.pop()}-{highest + 1:0{width}d}"
-    return next_numbers
+        return codes.pop(), width, highest + 1
+
+    def next(self, vendor_id: str) -> str:
+        code, width, number = self._next.get(vendor_id) or self._start(vendor_id)
+        self._next[vendor_id] = (code, width, number + 1)
+        return f"{code}-{number:0{width}d}"
+
+
+def _po_period(purchase_orders: pd.DataFrame) -> tuple[date, date]:
+    return (
+        purchase_orders["created_at"].min().date(),
+        purchase_orders["created_at"].max().date(),
+    )
+
+
+def _new_po_and_invoice(
+    rng: np.random.Generator,
+    *,
+    po_id: str,
+    invoice_id: str,
+    invoice_number: str,
+    vendor_id: str,
+    approved_paise: int,
+    invoice_paise: int,
+    po_period: tuple[date, date],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A PO created within ``po_period`` and its invoice dated 1-45 days later."""
+    po_created_at = sample_business_timestamps(rng, 1, *po_period)[0]
+    invoice_delay = int(rng.integers(MIN_INVOICE_DELAY_DAYS, MAX_INVOICE_DELAY_DAYS + 1))
+    invoice_date = po_created_at.astype("datetime64[D]") + np.timedelta64(invoice_delay, "D")
+    purchase_order = {
+        "po_id": po_id,
+        "vendor_id": vendor_id,
+        "approved_amount": approved_paise / 100,
+        "created_at": po_created_at,
+    }
+    invoice = {
+        "invoice_id": invoice_id,
+        "invoice_number": invoice_number,
+        "vendor_id": vendor_id,
+        "po_id": po_id,
+        "amount": invoice_paise / 100,
+        "invoice_date": invoice_date,
+    }
+    return purchase_order, invoice
+
+
+def _payment_row(
+    *,
+    payment_id: str,
+    invoice_id: str,
+    vendor_id: str,
+    amount_paise: int,
+    approver_id: str,
+    creator_id: str,
+    paid_at: np.datetime64,
+) -> dict[str, Any]:
+    return {
+        "payment_id": payment_id,
+        "invoice_id": invoice_id,
+        "vendor_id": vendor_id,
+        "amount": amount_paise / 100,
+        "approver_id": approver_id,
+        "creator_id": creator_id,
+        "paid_at": paid_at,
+    }
+
+
+def _combine_all(
+    purchase_orders: pd.DataFrame,
+    invoices: pd.DataFrame,
+    payments: pd.DataFrame,
+    new_purchase_orders: list[dict[str, Any]],
+    new_invoices: list[dict[str, Any]],
+    new_payments: list[dict[str, Any]],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    return (
+        _combine(
+            purchase_orders,
+            pd.DataFrame(new_purchase_orders, columns=list(PURCHASE_ORDER_DTYPES)),
+            PURCHASE_ORDER_DTYPES,
+        ),
+        _combine(
+            invoices, pd.DataFrame(new_invoices, columns=list(INVOICE_DTYPES)), INVOICE_DTYPES
+        ),
+        _combine(
+            payments, pd.DataFrame(new_payments, columns=list(PAYMENT_DTYPES)), PAYMENT_DTYPES
+        ),
+    )
+
+
+def _invoiced_vendor_ids(invoices: pd.DataFrame) -> list[str]:
+    return sorted(invoices["vendor_id"].unique())
 
 
 def inject_split_payments(
@@ -322,7 +426,7 @@ def inject_split_payments(
     limit = _resolve_approval_limit(approval_limit)
     lowest_paise, highest_paise = _split_amount_range_paise(limit)
 
-    eligible_vendor_ids = sorted(invoices["vendor_id"].unique())
+    eligible_vendor_ids = _invoiced_vendor_ids(invoices)
     if count > len(eligible_vendor_ids):
         raise InsufficientDataError(
             f"cannot inject {count} split-payment instances: dataset has only "
@@ -338,7 +442,7 @@ def inject_split_payments(
     payments_per_instance = rng.choice(
         SPLIT_PAYMENTS_PER_INSTANCE_CHOICES, size=count, p=SPLIT_PAYMENTS_PER_INSTANCE_PROBABILITIES
     )
-    invoice_numbers = _next_invoice_numbers(invoices, vendor_ids)
+    invoice_numbering = _InvoiceNumbering(invoices)
     po_ids = next_sequential_ids(PURCHASE_ORDER_ID_PREFIX, purchase_orders["po_id"], count)
     invoice_ids = next_sequential_ids(INVOICE_ID_PREFIX, invoices["invoice_id"], count)
     payment_ids = iter(
@@ -346,9 +450,6 @@ def inject_split_payments(
             PAYMENT_ID_PREFIX, payments["payment_id"], int(payments_per_instance.sum())
         )
     )
-    if count > 0:
-        po_period_start = purchase_orders["created_at"].min().date()
-        po_period_end = purchase_orders["created_at"].max().date()
     employee_ids = employees["employee_id"].to_numpy(dtype=object)
 
     new_purchase_orders, new_invoices, new_payments, ground_truth_rows = [], [], [], []
@@ -362,11 +463,21 @@ def inject_split_payments(
         billed_fraction = rng.uniform(MIN_BILLED_FRACTION, MAX_BILLED_FRACTION)
         approved_paise = max(total_paise, math.ceil(total_paise / billed_fraction))
 
-        po_created_at = sample_business_timestamps(rng, 1, po_period_start, po_period_end)[0]
-        invoice_delay = int(rng.integers(MIN_INVOICE_DELAY_DAYS, MAX_INVOICE_DELAY_DAYS + 1))
-        invoice_date = po_created_at.astype("datetime64[D]") + np.timedelta64(invoice_delay, "D")
+        po_id, invoice_id = po_ids[index], invoice_ids[index]
+        purchase_order, invoice = _new_po_and_invoice(
+            rng,
+            po_id=po_id,
+            invoice_id=invoice_id,
+            invoice_number=invoice_numbering.next(vendor_id),
+            vendor_id=vendor_id,
+            approved_paise=approved_paise,
+            invoice_paise=total_paise,
+            po_period=_po_period(purchase_orders),
+        )
+        new_purchase_orders.append(purchase_order)
+        new_invoices.append(invoice)
 
-        first_paid_at = sample_payment_times(rng, np.array([invoice_date]))[0]
+        first_paid_at = sample_payment_times(rng, np.array([invoice["invoice_date"]]))[0]
         later_offsets = np.sort(rng.integers(0, MAX_SPLIT_WINDOW_BUSINESS_DAYS + 1, size=parts - 1))
         later_days = np.busday_offset(first_paid_at.astype("datetime64[D]"), later_offsets)
         later_seconds = rng.integers(
@@ -378,25 +489,6 @@ def inject_split_payments(
         paid_at = np.sort(np.concatenate(([first_paid_at], later_paid_at)))
         creator_ids, approver_ids = pick_creators_and_approvers(rng, employee_ids, 1)
 
-        po_id, invoice_id = po_ids[index], invoice_ids[index]
-        new_purchase_orders.append(
-            {
-                "po_id": po_id,
-                "vendor_id": vendor_id,
-                "approved_amount": approved_paise / 100,
-                "created_at": po_created_at,
-            }
-        )
-        new_invoices.append(
-            {
-                "invoice_id": invoice_id,
-                "invoice_number": invoice_numbers[vendor_id],
-                "vendor_id": vendor_id,
-                "po_id": po_id,
-                "amount": total_paise / 100,
-                "invoice_date": invoice_date,
-            }
-        )
         ground_truth_rows.append(
             _ground_truth_row(scenario_id, "purchase_order", po_id, SPLIT_PAYMENT, True)
         )
@@ -406,32 +498,27 @@ def inject_split_payments(
         for amount_paise, payment_time in zip(amounts_paise, paid_at, strict=True):
             payment_id = next(payment_ids)
             new_payments.append(
-                {
-                    "payment_id": payment_id,
-                    "invoice_id": invoice_id,
-                    "vendor_id": vendor_id,
-                    "amount": int(amount_paise) / 100,
-                    "approver_id": approver_ids[0],
-                    "creator_id": creator_ids[0],
-                    "paid_at": payment_time,
-                }
+                _payment_row(
+                    payment_id=payment_id,
+                    invoice_id=invoice_id,
+                    vendor_id=vendor_id,
+                    amount_paise=int(amount_paise),
+                    approver_id=approver_ids[0],
+                    creator_id=creator_ids[0],
+                    paid_at=payment_time,
+                )
             )
             ground_truth_rows.append(
                 _ground_truth_row(scenario_id, "payment", payment_id, SPLIT_PAYMENT, True)
             )
 
+    combined_pos, combined_invoices, combined_payments = _combine_all(
+        purchase_orders, invoices, payments, new_purchase_orders, new_invoices, new_payments
+    )
     return ScenarioResult(
-        purchase_orders=_combine(
-            purchase_orders,
-            pd.DataFrame(new_purchase_orders, columns=list(PURCHASE_ORDER_DTYPES)),
-            PURCHASE_ORDER_DTYPES,
-        ),
-        invoices=_combine(
-            invoices, pd.DataFrame(new_invoices, columns=list(INVOICE_DTYPES)), INVOICE_DTYPES
-        ),
-        payments=_combine(
-            payments, pd.DataFrame(new_payments, columns=list(PAYMENT_DTYPES)), PAYMENT_DTYPES
-        ),
+        purchase_orders=combined_pos,
+        invoices=combined_invoices,
+        payments=combined_payments,
         ground_truth=_ground_truth_frame(ground_truth_rows),
         metadata=ScenarioMetadata(
             anomaly_type=SPLIT_PAYMENT,
@@ -443,6 +530,146 @@ def inject_split_payments(
                 "payments_per_instance": list(SPLIT_PAYMENTS_PER_INSTANCE_CHOICES),
                 "min_fraction_of_limit": MIN_SPLIT_FRACTION_OF_LIMIT,
                 "max_window_business_days": MAX_SPLIT_WINDOW_BUSINESS_DAYS,
+            },
+        ),
+    )
+
+
+# --- Three-way mismatch ---------------------------------------------------------------
+
+
+def inject_three_way_mismatches(
+    rng: np.random.Generator,
+    purchase_orders: pd.DataFrame,
+    invoices: pd.DataFrame,
+    payments: pd.DataFrame,
+    employees: pd.DataFrame,
+    *,
+    invoice_exceeds_po_count: int,
+    payment_differs_count: int,
+) -> ScenarioResult:
+    """Inject PO -> invoice -> payment chains whose business values do not reconcile.
+
+    Each instance adds a new purchase order, invoice and payment for an existing vendor.
+    All references are valid and the vendor is the same on all three records; only the
+    amounts disagree:
+
+    * ``invoice_exceeds_po``: the invoice is 105-150% of the PO's approved amount; the
+      payment matches the invoice.
+    * ``payment_differs_from_invoice``: the invoice bills 90-100% of the PO, as in normal
+      data, but the payment is 102-125% of the invoice (an over-payment).
+
+    PO amounts are resampled from existing PO approved amounts so they look like normal
+    POs. Each mismatch is detectable from normal data alone: total invoiced per PO versus
+    ``approved_amount``, and total paid per invoice versus ``amount``.
+
+    Ground truth per instance: the PO, invoice and payment, all ``injected=True``.
+    ``metadata.parameters["mismatch_type_by_scenario"]`` gives each instance's type.
+
+    Raises:
+        TypeError: for a non-Generator ``rng``, non-int counts or non-DataFrame tables.
+        ValueError: for invalid tables, negative counts or malformed vendor invoice numbers.
+        InsufficientDataError: if instances are requested but there are no purchase orders
+            or no invoiced vendors to build them from.
+    """
+    require_generator(rng)
+    require_count("invoice_exceeds_po_count", invoice_exceeds_po_count)
+    require_count("payment_differs_count", payment_differs_count)
+    _validate_inputs(purchase_orders, invoices, payments, employees)
+
+    mismatch_types = [INVOICE_EXCEEDS_PO] * invoice_exceeds_po_count + [
+        PAYMENT_DIFFERS_FROM_INVOICE
+    ] * payment_differs_count
+    count = len(mismatch_types)
+    eligible_vendor_ids = _invoiced_vendor_ids(invoices)
+    if count > 0 and (purchase_orders.empty or not eligible_vendor_ids):
+        raise InsufficientDataError(
+            "cannot inject three-way mismatches: dataset needs at least one purchase order "
+            "and one invoiced vendor"
+        )
+
+    vendor_positions = rng.choice(len(eligible_vendor_ids), size=count) if count else []
+    existing_approved_paise = np.round(
+        purchase_orders["approved_amount"].to_numpy(dtype=np.float64) * 100
+    ).astype(np.int64)
+    template_approved_paise = rng.choice(existing_approved_paise, size=count) if count else []
+
+    invoice_numbering = _InvoiceNumbering(invoices)
+    po_ids = next_sequential_ids(PURCHASE_ORDER_ID_PREFIX, purchase_orders["po_id"], count)
+    invoice_ids = next_sequential_ids(INVOICE_ID_PREFIX, invoices["invoice_id"], count)
+    payment_ids = next_sequential_ids(PAYMENT_ID_PREFIX, payments["payment_id"], count)
+    employee_ids = employees["employee_id"].to_numpy(dtype=object)
+
+    new_purchase_orders, new_invoices, new_payments, ground_truth_rows = [], [], [], []
+    scenario_ids = _scenario_ids(THREE_WAY_MISMATCH, count)
+    for index, (scenario_id, mismatch_type) in enumerate(
+        zip(scenario_ids, mismatch_types, strict=True)
+    ):
+        vendor_id = eligible_vendor_ids[int(vendor_positions[index])]
+        approved_paise = int(template_approved_paise[index])
+        if mismatch_type == INVOICE_EXCEEDS_PO:
+            invoice_paise = math.ceil(approved_paise * rng.uniform(*INVOICE_OVER_PO_FACTOR_RANGE))
+            payment_paise = invoice_paise
+        else:
+            billed_fraction = rng.uniform(MIN_BILLED_FRACTION, MAX_BILLED_FRACTION)
+            invoice_paise = max(1, math.floor(approved_paise * billed_fraction))
+            payment_paise = math.ceil(
+                invoice_paise * rng.uniform(*PAYMENT_OVER_INVOICE_FACTOR_RANGE)
+            )
+
+        po_id, invoice_id, payment_id = po_ids[index], invoice_ids[index], payment_ids[index]
+        purchase_order, invoice = _new_po_and_invoice(
+            rng,
+            po_id=po_id,
+            invoice_id=invoice_id,
+            invoice_number=invoice_numbering.next(vendor_id),
+            vendor_id=vendor_id,
+            approved_paise=approved_paise,
+            invoice_paise=invoice_paise,
+            po_period=_po_period(purchase_orders),
+        )
+        paid_at = sample_payment_times(rng, np.array([invoice["invoice_date"]]))[0]
+        creator_ids, approver_ids = pick_creators_and_approvers(rng, employee_ids, 1)
+
+        new_purchase_orders.append(purchase_order)
+        new_invoices.append(invoice)
+        new_payments.append(
+            _payment_row(
+                payment_id=payment_id,
+                invoice_id=invoice_id,
+                vendor_id=vendor_id,
+                amount_paise=payment_paise,
+                approver_id=approver_ids[0],
+                creator_id=creator_ids[0],
+                paid_at=paid_at,
+            )
+        )
+        for entity_type, entity_id in (
+            ("purchase_order", po_id),
+            ("invoice", invoice_id),
+            ("payment", payment_id),
+        ):
+            ground_truth_rows.append(
+                _ground_truth_row(scenario_id, entity_type, entity_id, THREE_WAY_MISMATCH, True)
+            )
+
+    combined_pos, combined_invoices, combined_payments = _combine_all(
+        purchase_orders, invoices, payments, new_purchase_orders, new_invoices, new_payments
+    )
+    return ScenarioResult(
+        purchase_orders=combined_pos,
+        invoices=combined_invoices,
+        payments=combined_payments,
+        ground_truth=_ground_truth_frame(ground_truth_rows),
+        metadata=ScenarioMetadata(
+            anomaly_type=THREE_WAY_MISMATCH,
+            requested_count=count,
+            injected_count=count,
+            scenario_ids=scenario_ids,
+            parameters={
+                "mismatch_type_by_scenario": dict(zip(scenario_ids, mismatch_types, strict=True)),
+                "invoice_over_po_factor_range": list(INVOICE_OVER_PO_FACTOR_RANGE),
+                "payment_over_invoice_factor_range": list(PAYMENT_OVER_INVOICE_FACTOR_RANGE),
             },
         ),
     )
