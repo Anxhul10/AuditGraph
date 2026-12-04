@@ -1,10 +1,24 @@
 # Shared audit rules for AuditGraph.
 #
 # This file is the single source of truth for rule parameters. The synthetic data
-# generator and the audit detectors must both read values from here; never hardcode
-# them elsewhere.
+# generator and the audit detectors must both read values from here (via
+# src/config.py); never hardcode them elsewhere.
 
-approval:
+settings:
   # Payments at or above this amount (INR) require higher-level approval.
   # Split-payment detection looks for related payments that stay just below it.
-  threshold_inr: 100000
+  approval_limit: 100000
+
+rules:
+  duplicate_invoices:
+    enabled: true
+  split_payments:
+    enabled: true
+  three_way_mismatch:
+    enabled: true
+  vendor_outliers:
+    enabled: true
+  segregation_of_duties:
+    enabled: true
+  benford:
+    enabled: true

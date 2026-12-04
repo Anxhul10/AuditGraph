@@ -27,7 +27,7 @@ row was injected. Everything about injection lives in the evaluation zone.
 | Time zone | Timestamps are stored without a time zone and interpreted as IST. **Open question Q10.** |
 | Text | `VARCHAR`, trimmed. Empty strings are not used in place of `NULL`. |
 | Nullability | Columns are `NOT NULL` unless listed as nullable below. |
-| Approval threshold | ₹100,000, defined only in `config/rules.yaml` (`approval.threshold_inr`); never copied into the schema or data. |
+| Approval threshold | ₹100,000, defined only in `config/rules.yaml` (`settings.approval_limit`); never copied into the schema or data. |
 
 Types are given as DuckDB SQL types.
 
