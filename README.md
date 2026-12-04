@@ -132,6 +132,26 @@ uv run ruff format --check .   # formatting check (use `ruff format .` to apply)
 CI runs the same checks on every push and pull request to `main`; see
 [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
+## Frontend
+
+A React + TypeScript + Vite app in `frontend/` (Node.js 22.12 or newer). It currently has
+one page that runs the audit on a generated dataset and lists findings with their
+evidence.
+
+```bash
+cd frontend
+cp .env.example .env.local   # sets VITE_API_BASE_URL and the dev proxy target
+npm install
+npm run dev                  # http://localhost:5173
+npm run typecheck
+npm test
+npm run build
+```
+
+`VITE_API_BASE_URL` is required; the app shows a configuration error without it. In
+development the Vite server forwards `/api/*` to `VITE_DEV_PROXY_TARGET`. The backend API
+must be running there for the page to show findings.
+
 ## Configuration
 
 Shared audit rule parameters live in [config/rules.yaml](config/rules.yaml). The ₹100,000
