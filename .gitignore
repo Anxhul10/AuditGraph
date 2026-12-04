@@ -7,18 +7,26 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Generated data and databases
-data/*
-!data/.gitkeep
+# Generated data (raw, processed, and ground-truth evaluation labels).
+# Everything under data/ is ignored except the directory placeholders.
+data/**
+!data/**/
+!data/**/.gitkeep
+
+# Local databases
 *.duckdb
 *.duckdb.wal
 *.sqlite
 *.sqlite3
 *.db
 
-# Environment and secrets
+# Environment, secrets, and API keys
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+secrets/
 
 # Editors / OS
 .vscode/
