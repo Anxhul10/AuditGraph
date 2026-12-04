@@ -88,6 +88,8 @@ OUTLIER_TRANSACTIONS_PER_VENDOR_RANGE: tuple[int, int] = (3, 6)
 MIN_POPULATION_PAYMENTS = 30
 MAD_TO_SIGMA = 1.4826
 
+SEGREGATION_OF_DUTIES = "segregation_of_duties"
+
 INVOICE_NUMBER_PATTERN = re.compile(r"([A-Z]+)-(\d+)")
 
 
@@ -872,5 +874,118 @@ def inject_vendor_outliers(
                 "outlier_amount_maximum": distribution.maximum,
                 "transactions_per_vendor_range": list(OUTLIER_TRANSACTIONS_PER_VENDOR_RANGE),
             },
+        ),
+    )
+
+
+# --- Segregation of duties ------------------------------------------------------------
+
+
+def inject_segregation_of_duties_violations(
+    rng: np.random.Generator,
+    purchase_orders: pd.DataFrame,
+    invoices: pd.DataFrame,
+    payments: pd.DataFrame,
+    employees: pd.DataFrame,
+    count: int,
+) -> ScenarioResult:
+    """Inject ``count`` payments created and approved by the same existing employee.
+
+    Each instance adds a new, otherwise normal PO -> invoice -> payment chain for an
+    existing vendor: the PO amount is resampled from existing PO amounts, the invoice
+    bills 90-100% of it, and the payment equals the invoice. Only the payment breaks the
+    rule, with ``creator_id == approver_id``. Using a new chain, rather than paying an
+    existing invoice again, keeps every other relationship consistent.
+
+    Ground truth per instance: the violating payment (``injected=True``) and the
+    employee who both created and approved it (``injected=False``, existing record). The
+    supporting PO and invoice are not violations and are not labelled.
+
+    Raises:
+        TypeError: for a non-Generator ``rng``, non-int ``count`` or non-DataFrame tables.
+        ValueError: for invalid tables or a negative ``count``.
+        InsufficientDataError: if payments are requested but there are no purchase orders
+            or no invoiced vendors.
+    """
+    require_generator(rng)
+    require_count("count", count)
+    _validate_inputs(purchase_orders, invoices, payments, employees)
+
+    eligible_vendor_ids = _invoiced_vendor_ids(invoices)
+    if count > 0 and (purchase_orders.empty or not eligible_vendor_ids):
+        raise InsufficientDataError(
+            "cannot inject segregation-of-duties violations: dataset needs at least one "
+            "purchase order and one invoiced vendor"
+        )
+
+    employee_ids = employees["employee_id"].to_numpy(dtype=object)
+    existing_approved_paise = np.round(
+        purchase_orders["approved_amount"].to_numpy(dtype=np.float64) * 100
+    ).astype(np.int64)
+    vendor_positions = rng.choice(len(eligible_vendor_ids), size=count) if count else []
+    template_approved_paise = rng.choice(existing_approved_paise, size=count) if count else []
+    self_approving_employee_ids = rng.choice(employee_ids, size=count) if count else []
+
+    invoice_numbering = _InvoiceNumbering(invoices)
+    po_ids = next_sequential_ids(PURCHASE_ORDER_ID_PREFIX, purchase_orders["po_id"], count)
+    invoice_ids = next_sequential_ids(INVOICE_ID_PREFIX, invoices["invoice_id"], count)
+    payment_ids = next_sequential_ids(PAYMENT_ID_PREFIX, payments["payment_id"], count)
+
+    new_purchase_orders, new_invoices, new_payments, ground_truth_rows = [], [], [], []
+    scenario_ids = _scenario_ids(SEGREGATION_OF_DUTIES, count)
+    for index, scenario_id in enumerate(scenario_ids):
+        vendor_id = eligible_vendor_ids[int(vendor_positions[index])]
+        employee_id = self_approving_employee_ids[index]
+        approved_paise = int(template_approved_paise[index])
+        billed_fraction = rng.uniform(MIN_BILLED_FRACTION, MAX_BILLED_FRACTION)
+        invoice_paise = max(1, math.floor(approved_paise * billed_fraction))
+
+        po_id, invoice_id, payment_id = po_ids[index], invoice_ids[index], payment_ids[index]
+        purchase_order, invoice = _new_po_and_invoice(
+            rng,
+            po_id=po_id,
+            invoice_id=invoice_id,
+            invoice_number=invoice_numbering.next(vendor_id),
+            vendor_id=vendor_id,
+            approved_paise=approved_paise,
+            invoice_paise=invoice_paise,
+            po_period=_po_period(purchase_orders),
+        )
+        paid_at = sample_payment_times(rng, np.array([invoice["invoice_date"]]))[0]
+
+        new_purchase_orders.append(purchase_order)
+        new_invoices.append(invoice)
+        new_payments.append(
+            _payment_row(
+                payment_id=payment_id,
+                invoice_id=invoice_id,
+                vendor_id=vendor_id,
+                amount_paise=invoice_paise,
+                approver_id=employee_id,
+                creator_id=employee_id,
+                paid_at=paid_at,
+            )
+        )
+        ground_truth_rows.append(
+            _ground_truth_row(scenario_id, "payment", payment_id, SEGREGATION_OF_DUTIES, True)
+        )
+        ground_truth_rows.append(
+            _ground_truth_row(scenario_id, "employee", employee_id, SEGREGATION_OF_DUTIES, False)
+        )
+
+    combined_pos, combined_invoices, combined_payments = _combine_all(
+        purchase_orders, invoices, payments, new_purchase_orders, new_invoices, new_payments
+    )
+    return ScenarioResult(
+        purchase_orders=combined_pos,
+        invoices=combined_invoices,
+        payments=combined_payments,
+        ground_truth=_ground_truth_frame(ground_truth_rows),
+        metadata=ScenarioMetadata(
+            anomaly_type=SEGREGATION_OF_DUTIES,
+            requested_count=count,
+            injected_count=count,
+            scenario_ids=scenario_ids,
+            parameters={"rule": "creator_id == approver_id", "violating_entity_type": "payment"},
         ),
     )
