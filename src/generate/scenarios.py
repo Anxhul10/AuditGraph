@@ -90,6 +90,15 @@ MAD_TO_SIGMA = 1.4826
 
 SEGREGATION_OF_DUTIES = "segregation_of_duties"
 
+BENFORD_DEVIATION = "benford_deviation"
+FIRST_DIGITS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+# Distorted leading-digit distribution: uniform over 1-9, a common shape for invented
+# numbers. (Benford's Law expects about 30.1% ones and 4.6% nines.)
+DISTORTED_FIRST_DIGIT_PROBABILITIES: tuple[float, ...] = (1 / 9,) * 9
+DEFAULT_BENFORD_TRANSACTIONS_PER_VENDOR = 400
+# Generator guard: first-digit tests on small groups are too noisy to be meaningful.
+MIN_BENFORD_TRANSACTIONS_PER_VENDOR = 200
+
 INVOICE_NUMBER_PATTERN = re.compile(r"([A-Z]+)-(\d+)")
 
 
@@ -987,5 +996,202 @@ def inject_segregation_of_duties_violations(
             injected_count=count,
             scenario_ids=scenario_ids,
             parameters={"rule": "creator_id == approver_id", "violating_entity_type": "payment"},
+        ),
+    )
+
+
+# --- Benford's Law deviation ----------------------------------------------------------
+
+
+def first_digits(amounts: np.ndarray) -> np.ndarray:
+    """Leading (most significant) digit of each positive amount."""
+    if (amounts <= 0).any():
+        raise ValueError("first digits are only defined for positive amounts")
+    mantissas = amounts / 10 ** np.floor(np.log10(amounts))
+    # Guard against floating-point mantissas such as 9.999999 or 10.0000001.
+    return np.clip(np.floor(mantissas + 1e-9).astype(np.int64), 1, 9)
+
+
+def _with_first_digits(
+    amounts: np.ndarray,
+    digits: np.ndarray,
+    minimum: float,
+    maximum: float,
+) -> np.ndarray:
+    """Replace each amount's leading digit, keeping the rest of its digits.
+
+    The order of magnitude moves by one only if needed to stay within [minimum, maximum].
+    """
+    exponents = np.floor(np.log10(amounts))
+    remainder = amounts / 10**exponents - np.floor(amounts / 10**exponents)
+    mantissas = digits + np.minimum(remainder, 0.99)
+
+    candidates = [mantissas * 10 ** (exponents + shift) for shift in (0, -1, 1)]
+    result = np.full(amounts.shape, np.nan)
+    for candidate in candidates:
+        rounded = np.round(candidate, 2)
+        fits = np.isnan(result) & (rounded >= minimum) & (rounded <= maximum)
+        fits &= first_digits(np.where(rounded > 0, rounded, 1.0)) == digits
+        result = np.where(fits, rounded, result)
+    if np.isnan(result).any():
+        raise ValueError(
+            f"normal amount range [{minimum}, {maximum}] is too narrow to place every "
+            "leading digit; it must span at least one order of magnitude"
+        )
+    return result
+
+
+def inject_benford_deviation(
+    rng: np.random.Generator,
+    purchase_orders: pd.DataFrame,
+    invoices: pd.DataFrame,
+    payments: pd.DataFrame,
+    employees: pd.DataFrame,
+    vendor_count: int,
+    transactions_per_vendor: int = DEFAULT_BENFORD_TRANSACTIONS_PER_VENDOR,
+) -> ScenarioResult:
+    """Give ``vendor_count`` vendors a large group of payments with distorted first digits.
+
+    Benford's Law is a screening signal for suitable, sufficiently large datasets that
+    span several orders of magnitude; a deviation is a reason to look closer, not proof
+    of fraud, and not every financial dataset is expected to follow it.
+
+    For each selected existing vendor, ``transactions_per_vendor`` new, internally
+    consistent PO -> invoice -> payment chains are added (invoice equals payment; the PO
+    covers it). Amounts start as draws from the normal amount distribution fitted to
+    existing payments (``src.generate.distributions``), then have their leading digit
+    replaced by one drawn uniformly from 1-9, keeping the remaining digits and staying
+    within the normal amount range. Grouping payments by vendor isolates the distorted
+    population. Normal records and other vendors are unchanged.
+
+    Ground truth per instance: the vendor whose payments form the tested group
+    (``injected=False``, existing record) and each new payment (``injected=True``).
+    Supporting POs and invoices are not labelled.
+
+    Raises:
+        TypeError: for a non-Generator ``rng``, non-int counts or non-DataFrame tables.
+        ValueError: for invalid tables, a negative ``vendor_count``, fewer than 200
+            ``transactions_per_vendor``, or a normal amount range narrower than one
+            order of magnitude.
+        InsufficientDataError: if there are fewer than 30 payments, fewer invoiced
+            vendors than ``vendor_count``, or no purchase orders.
+    """
+    require_generator(rng)
+    require_count("vendor_count", vendor_count)
+    require_count("transactions_per_vendor", transactions_per_vendor)
+    if transactions_per_vendor < MIN_BENFORD_TRANSACTIONS_PER_VENDOR:
+        raise ValueError(
+            f"transactions_per_vendor must be at least {MIN_BENFORD_TRANSACTIONS_PER_VENDOR} "
+            f"for a first-digit test to be meaningful, got {transactions_per_vendor}"
+        )
+    _validate_inputs(purchase_orders, invoices, payments, employees)
+    statistics = log_amount_statistics(payments["amount"])
+    minimum = float(payments["amount"].min())
+    maximum = float(payments["amount"].max())
+    if maximum < 10 * minimum:
+        raise ValueError(
+            f"normal amount range [{minimum}, {maximum}] is too narrow to place every "
+            "leading digit; it must span at least one order of magnitude"
+        )
+    magnitude_distribution = LogNormalAmountDistribution(
+        median=math.exp(statistics.median_log),
+        sigma=statistics.robust_sigma,
+        minimum=minimum,
+        maximum=maximum,
+    )
+
+    eligible_vendor_ids = _invoiced_vendor_ids(invoices)
+    if vendor_count > len(eligible_vendor_ids):
+        raise InsufficientDataError(
+            f"cannot inject {vendor_count} Benford-deviation vendors: dataset has only "
+            f"{len(eligible_vendor_ids)} vendors with invoices"
+        )
+    if vendor_count > 0 and purchase_orders.empty:
+        raise InsufficientDataError(
+            "cannot inject a Benford deviation: dataset has no purchase orders"
+        )
+
+    vendor_ids = [
+        eligible_vendor_ids[int(position)]
+        for position in np.sort(
+            rng.choice(len(eligible_vendor_ids), size=vendor_count, replace=False)
+        )
+    ]
+    total = vendor_count * transactions_per_vendor
+    base_amounts = sample_amounts(rng, total, magnitude_distribution)
+    digits = rng.choice(FIRST_DIGITS, size=total, p=DISTORTED_FIRST_DIGIT_PROBABILITIES)
+    amounts = _with_first_digits(base_amounts, digits, minimum, maximum)
+    amounts_paise = iter(np.round(amounts * 100).astype(np.int64))
+
+    invoice_numbering = _InvoiceNumbering(invoices)
+    po_ids = iter(next_sequential_ids(PURCHASE_ORDER_ID_PREFIX, purchase_orders["po_id"], total))
+    invoice_ids = iter(next_sequential_ids(INVOICE_ID_PREFIX, invoices["invoice_id"], total))
+    payment_ids = iter(next_sequential_ids(PAYMENT_ID_PREFIX, payments["payment_id"], total))
+    employee_ids = employees["employee_id"].to_numpy(dtype=object)
+
+    new_purchase_orders, new_invoices, new_payments, ground_truth_rows = [], [], [], []
+    scenario_ids = _scenario_ids(BENFORD_DEVIATION, vendor_count)
+    for scenario_id, vendor_id in zip(scenario_ids, vendor_ids, strict=True):
+        ground_truth_rows.append(
+            _ground_truth_row(scenario_id, "vendor", vendor_id, BENFORD_DEVIATION, False)
+        )
+        for _ in range(transactions_per_vendor):
+            amount_paise = int(next(amounts_paise))
+            billed_fraction = rng.uniform(MIN_BILLED_FRACTION, MAX_BILLED_FRACTION)
+            approved_paise = max(amount_paise, math.ceil(amount_paise / billed_fraction))
+            po_id, invoice_id, payment_id = next(po_ids), next(invoice_ids), next(payment_ids)
+
+            purchase_order, invoice = _new_po_and_invoice(
+                rng,
+                po_id=po_id,
+                invoice_id=invoice_id,
+                invoice_number=invoice_numbering.next(vendor_id),
+                vendor_id=vendor_id,
+                approved_paise=approved_paise,
+                invoice_paise=amount_paise,
+                po_period=_po_period(purchase_orders),
+            )
+            paid_at = sample_payment_times(rng, np.array([invoice["invoice_date"]]))[0]
+            creator_ids, approver_ids = pick_creators_and_approvers(rng, employee_ids, 1)
+
+            new_purchase_orders.append(purchase_order)
+            new_invoices.append(invoice)
+            new_payments.append(
+                _payment_row(
+                    payment_id=payment_id,
+                    invoice_id=invoice_id,
+                    vendor_id=vendor_id,
+                    amount_paise=amount_paise,
+                    approver_id=approver_ids[0],
+                    creator_id=creator_ids[0],
+                    paid_at=paid_at,
+                )
+            )
+            ground_truth_rows.append(
+                _ground_truth_row(scenario_id, "payment", payment_id, BENFORD_DEVIATION, True)
+            )
+
+    combined_pos, combined_invoices, combined_payments = _combine_all(
+        purchase_orders, invoices, payments, new_purchase_orders, new_invoices, new_payments
+    )
+    return ScenarioResult(
+        purchase_orders=combined_pos,
+        invoices=combined_invoices,
+        payments=combined_payments,
+        ground_truth=_ground_truth_frame(ground_truth_rows),
+        metadata=ScenarioMetadata(
+            anomaly_type=BENFORD_DEVIATION,
+            requested_count=vendor_count,
+            injected_count=vendor_count,
+            scenario_ids=scenario_ids,
+            parameters={
+                "grouping": "vendor_id",
+                "amount_field": "payments.amount",
+                "transactions_per_vendor": transactions_per_vendor,
+                "first_digit_probabilities": dict(
+                    zip(FIRST_DIGITS, DISTORTED_FIRST_DIGIT_PROBABILITIES, strict=True)
+                ),
+                "amount_range": [minimum, maximum],
+            },
         ),
     )
