@@ -578,3 +578,29 @@ def test_dissimilar_names_skip_cores_already_in_use() -> None:
     (name,) = _dissimilar_names(np.random.default_rng(0), 1, existing)
 
     assert split_vendor_name(name)[0] == cores[0]
+
+
+def test_shared_account_groups_can_follow_similar_name_injection(normal: NormalData) -> None:
+    """Look-alike names (upper case, spelled-out suffixes, typos) must not break naming."""
+    lookalikes = inject_similar(normal, related_count=10, decoy_count=10)
+    used_cores = {name.lower().rsplit(" ", 1)[0] for name in lookalikes.vendors["name"]} | {
+        split_vendor_name(name)[0].lower() for name in normal.vendors["name"]
+    }
+
+    result = inject_shared_bank_account_groups(
+        np.random.default_rng(5),
+        lookalikes.vendors,
+        lookalikes.purchase_orders,
+        lookalikes.invoices,
+        lookalikes.payments,
+        normal.employees,
+        8,
+    )
+
+    new_names = result.vendors["name"].iloc[len(lookalikes.vendors) :]
+    for name in new_names:
+        core = split_vendor_name(name)[0].lower()
+        assert core not in used_cores
+        assert not any(
+            existing.lower().startswith(core + " ") for existing in lookalikes.vendors["name"]
+        )

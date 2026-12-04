@@ -136,8 +136,18 @@ def vary_vendor_name(rng: np.random.Generator, name: str, variation: str) -> str
 
 def _dissimilar_names(rng: np.random.Generator, count: int, existing_names: pd.Series) -> list[str]:
     """``count`` names whose prefix and industry words differ from each other and are
-    not used together by any existing vendor."""
-    used_cores = {split_vendor_name(name)[0] for name in existing_names}
+    not used together by any existing vendor.
+
+    Existing names may be variants (upper case, spelled-out suffixes, typos), so a core
+    counts as used when any existing name starts with it, ignoring case.
+    """
+    existing_lower = [name.lower() for name in existing_names]
+    used_cores = {
+        f"{prefix} {industry}"
+        for prefix in VENDOR_NAME_PREFIXES
+        for industry in VENDOR_NAME_INDUSTRIES
+        if any(name.startswith(f"{prefix} {industry} ".lower()) for name in existing_lower)
+    }
     prefixes = rng.permutation(len(VENDOR_NAME_PREFIXES))
     industries = rng.permutation(len(VENDOR_NAME_INDUSTRIES))
     names = []
