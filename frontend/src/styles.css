@@ -249,9 +249,41 @@ code {
   text-align: right;
 }
 
+.findings__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 2px;
+  color: var(--color-muted);
+  font-size: 0.75rem;
+}
+
+.findings__id {
+  word-break: break-all;
+}
+
 .findings__rule {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.8rem;
+  font-size: 0.75rem;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--color-border);
+}
+
+.findings__title {
+  display: block;
+}
+
+.findings__description {
+  margin: 4px 0 0;
+  color: var(--color-muted);
+}
+
+.findings__evidence {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
 }
 
 .findings__detail-row td {

@@ -85,26 +85,30 @@ behind it.
 
 ## Current development status
 
-AuditGraph is at the **scaffolding stage**. None of the audit, graph, AI, API or
-frontend features exist yet.
+AuditGraph is in **early development**. The deterministic audit pipeline runs end to end
+on synthetic data: generate, validate, load into DuckDB, run six rules, and show findings
+with evidence through the API and a basic web page. Graph analysis, case management and
+the AI investigator do not exist yet.
 
 | Component | Status |
 |-----------|--------|
 | Repository structure and Python packaging (uv, `pyproject.toml`) | Done |
 | Shared rules config (`config/rules.yaml`) with a validated loader and tests | Done |
-| CI: Ruff lint, Ruff format check, pytest on GitHub Actions | Done |
-| Synthetic data generator with injected anomalies | Not started |
-| Validation and loading into DuckDB | Not started |
-| Deterministic audit rules | Not started |
-| Entity resolution and graph analysis | Not started |
-| Evaluation against ground truth | Not started |
+| CI: Ruff lint, Ruff format check, pytest on GitHub Actions | Done (backend only; the frontend is not checked in CI yet) |
+| Synthetic data generator: six anomaly scenarios and two vendor-relationship patterns | Done |
+| Validation and loading into DuckDB | Done |
+| Deterministic audit rules (six) and audit engine | Done |
+| Entity resolution and graph analysis | Not started (relationship patterns are injected but not detected) |
+| Evaluation against ground truth | Done for the development split; test split pending |
 | Cases and reviews in SQLite | Not started |
 | AI investigator and verifier | Not started |
-| FastAPI service | Not started |
-| React dashboard | Not started |
+| FastAPI service | Partial: `GET /health`, `POST /audit/runs`; no authentication |
+| React frontend | Partial: one findings page; no dashboard |
 | Docker / Docker Compose | Not started |
 
-No detection metrics are reported because no detectors exist yet.
+Development-split results on synthetic data are in [docs/benchmark.md](docs/benchmark.md).
+They describe behaviour on AuditGraph's own generated data, not performance on real
+ledgers, and the detectors have not been independently validated.
 
 ## Local setup
 
@@ -132,25 +136,54 @@ uv run ruff format --check .   # formatting check (use `ruff format .` to apply)
 CI runs the same checks on every push and pull request to `main`; see
 [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-## Frontend
+## Running the application locally
 
-A React + TypeScript + Vite app in `frontend/` (Node.js 22.12 or newer). It currently has
-one page that runs the audit on a generated dataset and lists findings with their
-evidence.
+The backend (FastAPI) and the frontend (React + Vite, Node.js 22.12 or newer) run as two
+processes. Use two terminals from the repository root.
+
+**1. Backend API** on http://127.0.0.1:8000:
+
+```bash
+uv sync
+uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Check it with `curl http://127.0.0.1:8000/health`. Interactive API docs are at
+http://127.0.0.1:8000/docs.
+
+By default the API audits datasets it generates from a seed. To also audit a stored
+analytical database, set `AUDITGRAPH_FINANCIAL_DATABASE` to the path of a DuckDB file
+before starting it. Optionally set `AUDITGRAPH_RULES_PATH` to use another rules file.
+
+**2. Frontend** on http://localhost:5173:
 
 ```bash
 cd frontend
-cp .env.example .env.local   # sets VITE_API_BASE_URL and the dev proxy target
-npm install
-npm run dev                  # http://localhost:5173
+cp .env.example .env.local   # first time only
+npm install                  # first time only
+npm run dev
+```
+
+`.env.local` sets two variables:
+
+- `VITE_API_BASE_URL=/api` is the base URL the browser calls. It is required; the app
+  shows a configuration error without it.
+- `VITE_DEV_PROXY_TARGET=http://localhost:8000` is where the Vite dev server forwards
+  `/api/*`. With the proxy, the backend needs no cross-origin (CORS) setup.
+
+Open http://localhost:5173, enter a seed (for example `7`) and choose **Run audit**. The
+page shows each finding's ID, rule, severity, description and evidence references;
+**Show evidence** lists the quoted record fields and metrics. Ground truth is never sent
+to the browser.
+
+**Frontend checks:**
+
+```bash
+cd frontend
 npm run typecheck
 npm test
 npm run build
 ```
-
-`VITE_API_BASE_URL` is required; the app shows a configuration error without it. In
-development the Vite server forwards `/api/*` to `VITE_DEV_PROXY_TARGET`. The backend API
-must be running there for the page to show findings.
 
 ## Configuration
 

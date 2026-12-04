@@ -18,7 +18,8 @@ export function RuleSummaryChart({ summaries }: { summaries: RuleSummary[] }) {
     }
     const chart = echarts.init(container.current);
     chart.setOption({
-      grid: { left: 8, right: 24, top: 8, bottom: 8, containLabel: true },
+      // Fixed left margin for the rule names (longest: "segregation_of_duties").
+      grid: { left: 160, right: 24, top: 8, bottom: 24 },
       tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
       xAxis: { type: "value", minInterval: 1 },
       yAxis: {

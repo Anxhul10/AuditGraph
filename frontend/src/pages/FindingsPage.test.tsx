@@ -100,6 +100,12 @@ describe("FindingsPage", () => {
 
     expect(screen.queryByText("Running audit rules…")).toBeNull();
     expect(screen.getByText(FINDING.title)).toBeTruthy();
+    expect(screen.getByText(FINDING.finding_id)).toBeTruthy();
+    expect(screen.getByText(FINDING.rule_id)).toBeTruthy();
+    expect(screen.getByText(FINDING.description)).toBeTruthy();
+    expect(screen.getByText("high")).toBeTruthy();
+    expect(screen.getByText("invoices/INV000001")).toBeTruthy();
+    expect(screen.getByText(/1 finding from 1 rules/).textContent).toContain("synthetic-7-test");
     expect(screen.getByTestId("chart").textContent).toBe("1 rules");
 
     fireEvent.click(screen.getByRole("button", { name: "Show evidence" }));

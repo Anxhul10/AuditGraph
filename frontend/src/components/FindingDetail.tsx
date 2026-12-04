@@ -1,24 +1,9 @@
-import type { Finding, TypedValue } from "../api/types";
-
-export function formatValue({ value, kind }: TypedValue): string {
-  if (value === null || kind === "null") {
-    return "—";
-  }
-  if (kind === "boolean") {
-    return value ? "yes" : "no";
-  }
-  if (kind === "float" && typeof value === "number") {
-    return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
-  }
-  // Decimals arrive as exact strings and are shown unchanged.
-  return String(value);
-}
+import type { Finding } from "../api/types";
+import { formatValue } from "../format";
 
 export function FindingDetail({ finding }: { finding: Finding }) {
   return (
     <div className="finding-detail">
-      <p className="finding-detail__description">{finding.description}</p>
-
       <h4>Affected entities</h4>
       <ul className="finding-detail__entities">
         {finding.entities.map((entity) => (
