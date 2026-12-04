@@ -14,6 +14,7 @@ import pandas as pd
 from src.generate.distributions import LogNormalAmountDistribution, sample_amounts
 from src.generate.identifiers import make_sequential_ids
 from src.generate.names import generate_employee_names, generate_vendor_names
+from src.generate.validation import require_count, require_generator
 
 VENDOR_DTYPES: dict[str, str] = {
     "vendor_id": "str",
@@ -62,18 +63,6 @@ BUSINESS_DAY_START_SECONDS = 9 * 3600
 BUSINESS_DAY_END_SECONDS = 18 * 3600
 
 
-def _require_generator(rng: object) -> None:
-    if not isinstance(rng, np.random.Generator):
-        raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
-
-
-def _require_count(name: str, value: object) -> None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative, got {value}")
-
-
 def _unique_digit_strings(rng: np.random.Generator, count: int, digits: int) -> list[str]:
     """Distinct ``digits``-long numeric strings without a leading zero."""
     lowest = 10 ** (digits - 1)
@@ -83,8 +72,8 @@ def _unique_digit_strings(rng: np.random.Generator, count: int, digits: int) -> 
 
 def generate_vendors(rng: np.random.Generator, count: int) -> pd.DataFrame:
     """Generate ``count`` vendors with unique names, bank accounts and tax IDs."""
-    _require_generator(rng)
-    _require_count("count", count)
+    require_generator(rng)
+    require_count("count", count)
 
     tax_numbers = rng.choice(10**TAX_ID_DIGITS, size=count, replace=False)
     vendors = pd.DataFrame(
@@ -100,8 +89,8 @@ def generate_vendors(rng: np.random.Generator, count: int) -> pd.DataFrame:
 
 def generate_employees(rng: np.random.Generator, count: int) -> pd.DataFrame:
     """Generate ``count`` employees with unique names and a department each."""
-    _require_generator(rng)
-    _require_count("count", count)
+    require_generator(rng)
+    require_count("count", count)
 
     department_indices = rng.integers(0, len(DEPARTMENTS), size=count)
     employees = pd.DataFrame(
@@ -163,8 +152,8 @@ def generate_purchase_orders(
         ValueError: for a negative ``count``, an invalid vendor table, an inverted
             period, or a period with no business days.
     """
-    _require_generator(rng)
-    _require_count("count", count)
+    require_generator(rng)
+    require_count("count", count)
     _validate_vendor_table(vendors)
     for name, value in (("period_start", period_start), ("period_end", period_end)):
         if not isinstance(value, date) or isinstance(value, pd.Timestamp):
