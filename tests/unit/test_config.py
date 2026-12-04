@@ -203,3 +203,20 @@ def test_approval_limit_is_not_hardcoded_in_source() -> None:
     ]
 
     assert offending_files == []
+
+
+def test_loaded_config_round_trips_through_model_dump() -> None:
+    from src.config import RulesConfig
+
+    config = load_rules()
+
+    assert RulesConfig.model_validate(config.model_dump()) == config
+
+
+def test_decimal_approval_limit_is_accepted_when_built_in_code() -> None:
+    from src.config import RulesConfig
+
+    raw = valid_config()
+    raw["settings"]["approval_limit"] = Decimal("12345.67")
+
+    assert RulesConfig.model_validate(raw).settings.approval_limit == Decimal("12345.67")

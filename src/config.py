@@ -30,7 +30,7 @@ class Settings(_StrictModel):
     @classmethod
     def require_numeric_value(cls, value: Any) -> Any:
         # YAML booleans and quoted strings would otherwise be coerced to numbers.
-        if isinstance(value, bool) or not isinstance(value, int | float):
+        if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
             raise ValueError(f"must be a number, got {type(value).__name__}")
         return value
 

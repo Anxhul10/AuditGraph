@@ -299,8 +299,23 @@ class AnalyticalDatabase:
         }
 
     def query(self, sql: str, parameters: Sequence[Any] | None = None) -> pd.DataFrame:
-        """Run a read query; pass values through ``parameters`` (``?`` placeholders)."""
+        """Run a read query; pass values through ``parameters`` (``?`` placeholders).
+
+        DECIMAL columns arrive as float64 in the DataFrame; use ``fetch_records`` when
+        exact amounts matter.
+        """
         return self.connection.execute(sql, list(parameters or [])).df()
+
+    def fetch_records(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Run a read query and return rows as dicts with DuckDB's Python types.
+
+        DECIMAL values stay ``decimal.Decimal`` and DATE values stay ``datetime.date``.
+        """
+        cursor = self.connection.execute(sql, list(parameters or []))
+        columns = [description[0] for description in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
     def read_table(self, table: str) -> pd.DataFrame:
         self._require_known_table(table)

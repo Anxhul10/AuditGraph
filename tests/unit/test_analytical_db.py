@@ -410,3 +410,22 @@ def test_context_manager_closes_on_error() -> None:
         raise ValueError("boom")
 
     assert database.is_closed
+
+
+def test_fetch_records_keeps_exact_decimal_and_date_types(
+    loaded: AnalyticalDatabase, tables: Tables
+) -> None:
+    invoice_id = tables["invoices"]["invoice_id"].iloc[0]
+
+    (record,) = loaded.fetch_records(
+        "SELECT invoice_id, amount, invoice_date FROM invoices WHERE invoice_id = ?", [invoice_id]
+    )
+
+    assert set(record) == {"invoice_id", "amount", "invoice_date"}
+    assert isinstance(record["amount"], Decimal)
+    assert record["amount"] == Decimal(f"{tables['invoices']['amount'].iloc[0]:.2f}")
+    assert type(record["invoice_date"]).__name__ == "date"
+
+
+def test_fetch_records_returns_empty_list_when_nothing_matches(loaded: AnalyticalDatabase) -> None:
+    assert loaded.fetch_records("SELECT * FROM vendors WHERE vendor_id = ?", ["none"]) == []
