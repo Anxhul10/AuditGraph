@@ -166,6 +166,31 @@ def generate_invoices(rng: np.random.Generator, purchase_orders: pd.DataFrame) -
     return invoices[list(INVOICE_DTYPES)].astype(INVOICE_DTYPES)
 
 
+def sample_payment_times(rng: np.random.Generator, invoice_dates: np.ndarray) -> np.ndarray:
+    """Payment timestamps 7-60 days after each invoice date, on a weekday, 09:00-18:00."""
+    count = invoice_dates.size
+    invoice_days = invoice_dates.astype("datetime64[D]")
+    delays = rng.integers(MIN_PAYMENT_DELAY_DAYS, MAX_PAYMENT_DELAY_DAYS + 1, size=count)
+    due_days = invoice_days + delays.astype("timedelta64[D]")
+    paid_days = np.busday_offset(due_days, 0, roll="forward").astype("datetime64[s]")
+    seconds = rng.integers(BUSINESS_DAY_START_SECONDS, BUSINESS_DAY_END_SECONDS, size=count)
+    return (paid_days + seconds.astype("timedelta64[s]")).astype("datetime64[us]")
+
+
+def pick_creators_and_approvers(
+    rng: np.random.Generator, employee_ids: np.ndarray, count: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Random (creator, approver) pairs; the two are always different employees."""
+    if employee_ids.size < 2:
+        raise ValueError("at least two employees are needed to separate creator and approver")
+    # Offsetting by 1..n-1 positions guarantees approver != creator.
+    creator_indices = rng.integers(0, employee_ids.size, size=count)
+    approver_indices = (
+        creator_indices + rng.integers(1, employee_ids.size, size=count)
+    ) % employee_ids.size
+    return employee_ids[creator_indices], employee_ids[approver_indices]
+
+
 def generate_payments(
     rng: np.random.Generator, invoices: pd.DataFrame, employees: pd.DataFrame
 ) -> pd.DataFrame:
@@ -189,28 +214,18 @@ def generate_payments(
         raise ValueError("invoices contains non-positive amount values")
 
     count = len(invoices)
-    employee_ids = employees["employee_id"].to_numpy(dtype=object)
-
-    invoice_days = invoices["invoice_date"].to_numpy().astype("datetime64[D]")
-    delays = rng.integers(MIN_PAYMENT_DELAY_DAYS, MAX_PAYMENT_DELAY_DAYS + 1, size=count)
-    due_days = invoice_days + delays.astype("timedelta64[D]")
-    paid_days = np.busday_offset(due_days, 0, roll="forward").astype("datetime64[s]")
-    seconds = rng.integers(BUSINESS_DAY_START_SECONDS, BUSINESS_DAY_END_SECONDS, size=count)
-    paid_at = (paid_days + seconds.astype("timedelta64[s]")).astype("datetime64[us]")
-
-    # Offsetting by 1..n-1 positions guarantees approver != creator.
-    creator_indices = rng.integers(0, employee_ids.size, size=count)
-    approver_indices = (
-        creator_indices + rng.integers(1, employee_ids.size, size=count)
-    ) % employee_ids.size
+    paid_at = sample_payment_times(rng, invoices["invoice_date"].to_numpy())
+    creator_ids, approver_ids = pick_creators_and_approvers(
+        rng, employees["employee_id"].to_numpy(dtype=object), count
+    )
 
     payments = pd.DataFrame(
         {
             "invoice_id": invoices["invoice_id"].to_numpy(dtype=object),
             "vendor_id": invoices["vendor_id"].to_numpy(dtype=object),
             "amount": invoices["amount"].to_numpy(dtype=np.float64),
-            "approver_id": employee_ids[approver_indices],
-            "creator_id": employee_ids[creator_indices],
+            "approver_id": approver_ids,
+            "creator_id": creator_ids,
             "paid_at": paid_at,
         }
     )

@@ -325,3 +325,10 @@ def test_more_vendors_than_invoice_prefixes_raises() -> None:
 
     with pytest.raises(ValueError, match="cannot assign invoice codes"):
         _vendor_invoice_codes(np.random.default_rng(0), too_many_vendors)
+
+
+def test_creator_and_approver_selection_needs_two_employees() -> None:
+    from src.generate.transactions import pick_creators_and_approvers
+
+    with pytest.raises(ValueError, match="at least two employees"):
+        pick_creators_and_approvers(np.random.default_rng(0), np.array(["E000001"]), 3)
