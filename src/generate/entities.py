@@ -110,7 +110,7 @@ def _business_days(period_start: date, period_end: date) -> np.ndarray:
     return days[np.is_busday(days)]
 
 
-def _sample_business_timestamps(
+def sample_business_timestamps(
     rng: np.random.Generator, count: int, period_start: date, period_end: date
 ) -> np.ndarray:
     """Timestamps on weekdays within the period, during 09:00-18:00."""
@@ -165,7 +165,7 @@ def generate_purchase_orders(
     activity = rng.lognormal(mean=0.0, sigma=VENDOR_ACTIVITY_SIGMA, size=vendor_ids.size)
     chosen_vendor_ids = rng.choice(vendor_ids, size=count, p=activity / activity.sum())
     approved_amounts = sample_amounts(rng, count, amount_distribution)
-    created_at = _sample_business_timestamps(rng, count, period_start, period_end)
+    created_at = sample_business_timestamps(rng, count, period_start, period_end)
 
     # Number POs chronologically; vendor and amount break ties deterministically.
     order = np.lexsort((approved_amounts, chosen_vendor_ids.astype(str), created_at))

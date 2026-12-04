@@ -51,7 +51,12 @@ def normal() -> NormalData:
 
 def inject(normal: NormalData, count: int = DUPLICATE_COUNT, seed: int = 11) -> ScenarioResult:
     return inject_duplicate_invoices(
-        np.random.default_rng(seed), normal.invoices, normal.payments, normal.employees, count
+        np.random.default_rng(seed),
+        normal.purchase_orders,
+        normal.invoices,
+        normal.payments,
+        normal.employees,
+        count,
     )
 
 
@@ -289,7 +294,12 @@ def test_requesting_more_duplicates_than_invoices_raises(normal: NormalData) -> 
 
     with pytest.raises(InsufficientDataError, match="only 3 invoices"):
         inject_duplicate_invoices(
-            np.random.default_rng(0), small_invoices, normal.payments, normal.employees, 4
+            np.random.default_rng(0),
+            normal.purchase_orders,
+            small_invoices,
+            normal.payments,
+            normal.employees,
+            4,
         )
 
 
@@ -297,7 +307,12 @@ def test_all_invoices_can_be_duplicated_when_count_equals_size(normal: NormalDat
     small_invoices = normal.invoices.head(5)
 
     result = inject_duplicate_invoices(
-        np.random.default_rng(0), small_invoices, normal.payments, normal.employees, 5
+        np.random.default_rng(0),
+        normal.purchase_orders,
+        small_invoices,
+        normal.payments,
+        normal.employees,
+        5,
     )
 
     assert set(ground_truth_ids(result, "invoice", False)) == set(small_invoices["invoice_id"])
@@ -312,7 +327,12 @@ def test_rejects_invoices_with_extra_columns(normal: NormalData) -> None:
 
     with pytest.raises(ValueError, match="columns must be exactly"):
         inject_duplicate_invoices(
-            np.random.default_rng(0), marked, normal.payments, normal.employees, 1
+            np.random.default_rng(0),
+            normal.purchase_orders,
+            marked,
+            normal.payments,
+            normal.employees,
+            1,
         )
 
 
@@ -321,7 +341,12 @@ def test_rejects_payments_with_extra_columns(normal: NormalData) -> None:
 
     with pytest.raises(ValueError, match="columns must be exactly"):
         inject_duplicate_invoices(
-            np.random.default_rng(0), normal.invoices, marked, normal.employees, 1
+            np.random.default_rng(0),
+            normal.purchase_orders,
+            normal.invoices,
+            marked,
+            normal.employees,
+            1,
         )
 
 
@@ -334,12 +359,22 @@ def test_rejects_invalid_count(normal: NormalData, count: object, error: type) -
 def test_rejects_non_generator_rng(normal: NormalData) -> None:
     with pytest.raises(TypeError, match="numpy.random.Generator"):
         inject_duplicate_invoices(
-            np.random.RandomState(0), normal.invoices, normal.payments, normal.employees, 1
+            np.random.RandomState(0),
+            normal.purchase_orders,
+            normal.invoices,
+            normal.payments,
+            normal.employees,
+            1,
         )
 
 
 def test_rejects_fewer_than_two_employees(normal: NormalData) -> None:
     with pytest.raises(ValueError, match="at least 2 rows"):
         inject_duplicate_invoices(
-            np.random.default_rng(0), normal.invoices, normal.payments, normal.employees.head(1), 1
+            np.random.default_rng(0),
+            normal.purchase_orders,
+            normal.invoices,
+            normal.payments,
+            normal.employees.head(1),
+            1,
         )
