@@ -1,0 +1,10 @@
+# Shared audit rules for AuditGraph.
+#
+# This file is the single source of truth for rule parameters. The synthetic data
+# generator and the audit detectors must both read values from here; never hardcode
+# them elsewhere.
+
+approval:
+  # Payments at or above this amount (INR) require higher-level approval.
+  # Split-payment detection looks for related payments that stay just below it.
+  threshold_inr: 100000
