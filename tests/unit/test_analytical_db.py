@@ -429,3 +429,19 @@ def test_fetch_records_keeps_exact_decimal_and_date_types(
 
 def test_fetch_records_returns_empty_list_when_nothing_matches(loaded: AnalyticalDatabase) -> None:
     assert loaded.fetch_records("SELECT * FROM vendors WHERE vendor_id = ?", ["none"]) == []
+
+
+def test_named_parameters_are_bound(loaded: AnalyticalDatabase, tables: Tables) -> None:
+    vendor_id = tables["payments"]["vendor_id"].iloc[0]
+
+    named = loaded.fetch_records(
+        "SELECT count(*) AS n FROM payments WHERE vendor_id = $vendor", {"vendor": vendor_id}
+    )
+    positional = loaded.query("SELECT count(*) AS n FROM payments WHERE vendor_id = ?", [vendor_id])
+
+    assert named[0]["n"] == positional.at[0, "n"] > 0
+
+
+def test_a_bare_string_is_not_accepted_as_parameters(loaded: AnalyticalDatabase) -> None:
+    with pytest.raises(TypeError, match="not a string"):
+        loaded.query("SELECT ?", "V000001")

@@ -22,6 +22,19 @@ import pandas as pd
 
 IN_MEMORY = ":memory:"
 
+# Positional values for ``?`` placeholders, or named values for ``$name`` placeholders.
+Parameters = Sequence[Any] | Mapping[str, Any] | None
+
+
+def _bind(parameters: Parameters) -> list[Any] | dict[str, Any]:
+    if parameters is None:
+        return []
+    if isinstance(parameters, Mapping):
+        return dict(parameters)
+    if isinstance(parameters, str | bytes):
+        raise TypeError("parameters must be a sequence or mapping of values, not a string")
+    return list(parameters)
+
 
 @dataclass(frozen=True)
 class ColumnDefinition:
@@ -298,22 +311,20 @@ class AnalyticalDatabase:
             if table.name in self.table_names()
         }
 
-    def query(self, sql: str, parameters: Sequence[Any] | None = None) -> pd.DataFrame:
+    def query(self, sql: str, parameters: Parameters = None) -> pd.DataFrame:
         """Run a read query; pass values through ``parameters`` (``?`` placeholders).
 
         DECIMAL columns arrive as float64 in the DataFrame; use ``fetch_records`` when
         exact amounts matter.
         """
-        return self.connection.execute(sql, list(parameters or [])).df()
+        return self.connection.execute(sql, _bind(parameters)).df()
 
-    def fetch_records(
-        self, sql: str, parameters: Sequence[Any] | None = None
-    ) -> list[dict[str, Any]]:
+    def fetch_records(self, sql: str, parameters: Parameters = None) -> list[dict[str, Any]]:
         """Run a read query and return rows as dicts with DuckDB's Python types.
 
         DECIMAL values stay ``decimal.Decimal`` and DATE values stay ``datetime.date``.
         """
-        cursor = self.connection.execute(sql, list(parameters or []))
+        cursor = self.connection.execute(sql, _bind(parameters))
         columns = [description[0] for description in cursor.description]
         return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
