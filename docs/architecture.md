@@ -1,0 +1,129 @@
+# AuditGraph architecture
+
+> **Status:** this document describes the *intended* design. Apart from the shared
+> rules configuration (`config/rules.yaml` and `src/config.py`), none of the components
+> below are implemented yet. See the status table in the [README](../README.md).
+
+## Data flow
+
+```mermaid
+flowchart TD
+    A[Synthetic financial data] --> B[Validation and loading]
+    B --> C[DuckDB audit engine]
+    C --> D[Entity resolution and graph analysis]
+    C --> E[Findings and evidence]
+    D --> E
+    E --> F[AI investigator + deterministic verifier]
+    F --> G[FastAPI]
+    G --> H[React dashboard]
+    H --> I[Human review]
+    I -->|decisions recorded| G
+
+    A -. ground-truth labels .-> GT[(data/ground_truth)]
+    GT -. read only by .-> EV[src/evaluation/evaluate.py]
+    E -. findings .-> EV
+```
+
+| Stage | Responsibility | Planned location |
+|-------|----------------|------------------|
+| Synthetic financial data | Seeded generator for vendors, employees, purchase orders, invoices and payments, with controlled injected anomalies. Writes ground-truth labels separately. | `src/generate/` |
+| Validation and loading | Validate generated or imported records against Pydantic schemas, reject invalid input with explicit errors, load into DuckDB. | `src/ingestion/`, `src/storage/` |
+| DuckDB audit engine | Run deterministic SQL rules and statistical tests; emit findings with links to the records involved. | `src/audit/`, `src/audit/rules/` |
+| Entity resolution and graph analysis | Match similar vendor names (RapidFuzz), build vendor–employee–bank-account graphs (NetworkX), flag shared identifiers and suspicious clusters. | `src/graph/` |
+| Findings and evidence | Store each finding with its rule ID, parameters, and the record IDs and values it rests on. | `src/storage/` |
+| AI investigator + deterministic verifier | LLM drafts a case narrative using read-only tools; a deterministic verifier checks each claim against stored evidence. | `src/agents/` |
+| FastAPI | Serve cases, findings, evidence and review actions. | `src/api/` |
+| React dashboard | Display cases, evidence and relationship graphs (ECharts). | separate frontend (later phase) |
+| Human review | A reviewer accepts, rejects or escalates each finding; every decision is recorded. | SQLite via `src/api/` |
+
+## DuckDB versus SQLite
+
+The two databases have separate jobs and are never used interchangeably.
+
+**DuckDB — financial analytical data**
+
+- Tables: `vendors`, `employees`, `purchase_orders`, `invoices`, `payments`.
+- Columnar and built for scans, joins and aggregations over many transactions, which is
+  what audit rules do (e.g. grouping payments by vendor and approver over a time window).
+- Treated as read-only by detection: rules query it and never modify it.
+- Can be rebuilt at any time from the generator (or source files) and a seed.
+
+**SQLite — application state**
+
+- Tables: `cases`, `case_findings`, `reviews`, `audit_history`.
+- Row-oriented and transactional, suited to many small inserts and updates as reviewers
+  work through cases.
+- Holds what people did and decided. This cannot be regenerated, so it is kept apart
+  from data that can.
+
+Keeping them separate means analytical data can be dropped and rebuilt without losing
+review history, and review activity never changes the data that findings were derived
+from.
+
+## Why audit detection is deterministic
+
+Audit findings have to be defensible. A reviewer, auditor or regulator must be able to
+ask "why was this flagged?" and get the same answer every time.
+
+- **Reproducible.** The same data and the same `config/rules.yaml` always produce the same
+  findings. Synthetic data uses seeded random generators, so whole runs can be repeated.
+- **Explainable.** Each finding comes from a named SQL rule or statistical test with
+  explicit parameters (such as the ₹100,000 approval threshold), and records the IDs of
+  the rows that triggered it.
+- **Testable.** Deterministic rules can be unit-tested against small hand-built datasets
+  with known expected output.
+- **Measurable.** Precision and recall against ground truth only mean something if
+  detection does not vary between runs.
+
+The LLM is therefore not part of detection. It works downstream, on findings that already
+exist.
+
+Thresholds are defined once in `config/rules.yaml`. The generator (to place split
+payments just below the threshold) and the split-payment detector (to look for them) both
+read the same value, so they cannot drift apart.
+
+## Why ground truth is isolated
+
+The generator knows which records it altered to create each anomaly. Those labels are the
+ground truth used to measure detection quality.
+
+- If detectors could see the labels, even indirectly, evaluation would measure leakage
+  rather than detection, and the metrics would be meaningless.
+- Ground truth is therefore stored separately (`data/ground_truth/`, never in the DuckDB
+  analytical database), and **only `src/evaluation/evaluate.py` may load it**.
+- Evaluation compares stored findings with the labels after detection has finished;
+  nothing flows back from evaluation into detection.
+- Generated labels are ignored by Git (`data/**` in `.gitignore`), so they are rebuilt
+  from a seed rather than committed.
+
+Metrics are reported only when they come from an actual evaluation run. They are never
+estimated or invented.
+
+## Why AI claims require verification
+
+Language models can produce fluent statements that the data does not support: wrong
+amounts, invented invoice numbers, or relationships that do not exist. In an audit
+context an unsupported claim is worse than no claim.
+
+The planned controls:
+
+1. **Read-only, approved tools.** The investigator can only call a fixed set of
+   read-only tools (e.g. fetch a finding, fetch an invoice by ID, list payments for a
+   vendor). It has no write access and cannot run arbitrary SQL.
+2. **Structured claims.** The investigator returns claims that reference specific
+   evidence (record IDs, amounts, dates), not free text alone.
+3. **Deterministic verification.** A verifier written in ordinary code checks each claim
+   against stored evidence. Claims that cannot be matched are flagged or removed before
+   a reviewer sees them.
+4. **Human decision.** The reviewer sees verified claims alongside the raw evidence and
+   makes the call. AI output is an aid to review, never a verdict.
+
+This keeps the AI layer useful for summarising and connecting findings while making sure
+every statement shown to a reviewer can be traced to a record.
+
+## Principles
+
+- An anomaly is not automatically fraud. Findings are evidence for review, not accusations.
+- Detection is deterministic; AI is advisory and verified.
+- Ground truth is visible only to evaluation.
+- Analytical data is rebuildable; human decisions are durable.
