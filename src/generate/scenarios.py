@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import load_rules
+from src.generate.distributions import LogNormalAmountDistribution, sample_amounts
 from src.generate.entities import (
     BUSINESS_DAY_END_SECONDS,
     BUSINESS_DAY_START_SECONDS,
@@ -74,6 +75,18 @@ PAYMENT_DIFFERS_FROM_INVOICE = "payment_differs_from_invoice"
 INVOICE_OVER_PO_FACTOR_RANGE: tuple[float, float] = (1.05, 1.50)
 # Payment amount as a multiple of the invoice amount (over-payment).
 PAYMENT_OVER_INVOICE_FACTOR_RANGE: tuple[float, float] = (1.02, 1.25)
+
+VENDOR_OUTLIER = "vendor_outlier"
+# Outlier amounts are placed by robust z-score of log(amount) against normal payments:
+# z = (log(amount) - median(log amounts)) / (1.4826 * MAD(log amounts)).
+OUTLIER_MIN_ROBUST_Z = 4.0
+OUTLIER_MEDIAN_ROBUST_Z = 5.0
+OUTLIER_MAX_ROBUST_Z = 6.0
+# Spread of outlier log-amounts, as a fraction of the population's robust sigma.
+OUTLIER_SIGMA_FRACTION = 0.5
+OUTLIER_TRANSACTIONS_PER_VENDOR_RANGE: tuple[int, int] = (3, 6)
+MIN_POPULATION_PAYMENTS = 30
+MAD_TO_SIGMA = 1.4826
 
 INVOICE_NUMBER_PATTERN = re.compile(r"([A-Z]+)-(\d+)")
 
@@ -670,6 +683,194 @@ def inject_three_way_mismatches(
                 "mismatch_type_by_scenario": dict(zip(scenario_ids, mismatch_types, strict=True)),
                 "invoice_over_po_factor_range": list(INVOICE_OVER_PO_FACTOR_RANGE),
                 "payment_over_invoice_factor_range": list(PAYMENT_OVER_INVOICE_FACTOR_RANGE),
+            },
+        ),
+    )
+
+
+# --- Vendor outliers ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LogAmountStatistics:
+    """Robust centre and spread of log(amount) for a set of payments."""
+
+    median_log: float
+    robust_sigma: float
+
+    def robust_z(self, amounts: np.ndarray) -> np.ndarray:
+        return (np.log(amounts) - self.median_log) / self.robust_sigma
+
+    def amount_at(self, robust_z: float) -> float:
+        return math.exp(self.median_log + robust_z * self.robust_sigma)
+
+
+def log_amount_statistics(amounts: pd.Series) -> LogAmountStatistics:
+    """Median and MAD-based sigma of log amounts.
+
+    Raises:
+        InsufficientDataError: if there are fewer than 30 amounts.
+        ValueError: if any amount is not positive, or the amounts have no spread.
+    """
+    values = amounts.to_numpy(dtype=np.float64)
+    if values.size < MIN_POPULATION_PAYMENTS:
+        raise InsufficientDataError(
+            f"need at least {MIN_POPULATION_PAYMENTS} payments to describe the normal "
+            f"amount population, got {values.size}"
+        )
+    if (values <= 0).any():
+        raise ValueError("payment amounts must be positive to take logarithms")
+    logs = np.log(values)
+    median_log = float(np.median(logs))
+    robust_sigma = MAD_TO_SIGMA * float(np.median(np.abs(logs - median_log)))
+    if robust_sigma == 0:
+        raise ValueError("payment amounts have no spread; cannot define outliers")
+    return LogAmountStatistics(median_log=median_log, robust_sigma=robust_sigma)
+
+
+def outlier_amount_distribution(statistics: LogAmountStatistics) -> LogNormalAmountDistribution:
+    """Log-normal distribution of outlier amounts, truncated to robust z in [4, 6]."""
+    return LogNormalAmountDistribution(
+        median=statistics.amount_at(OUTLIER_MEDIAN_ROBUST_Z),
+        sigma=OUTLIER_SIGMA_FRACTION * statistics.robust_sigma,
+        minimum=math.ceil(statistics.amount_at(OUTLIER_MIN_ROBUST_Z) * 100) / 100,
+        maximum=math.floor(statistics.amount_at(OUTLIER_MAX_ROBUST_Z) * 100) / 100,
+    )
+
+
+def inject_vendor_outliers(
+    rng: np.random.Generator,
+    purchase_orders: pd.DataFrame,
+    invoices: pd.DataFrame,
+    payments: pd.DataFrame,
+    employees: pd.DataFrame,
+    vendor_count: int,
+) -> ScenarioResult:
+    """Give ``vendor_count`` distinct existing vendors unusually large transactions.
+
+    The normal population is described by the median and MAD-based sigma of log payment
+    amounts. Outlier amounts come from ``src.generate.distributions`` with a median at
+    robust z = 5, truncated to z between 4 and 6, so every injected amount is far above
+    normal payments.
+
+    Each selected vendor receives 3-6 new, internally consistent PO -> invoice ->
+    payment chains: invoice and payment both equal the outlier amount and the PO covers
+    it, so only the size is unusual. Other vendors, the vendor table and existing rows
+    are unchanged.
+
+    Ground truth per instance: the vendor (``injected=False``, existing record) and every
+    new PO, invoice and payment (``injected=True``).
+
+    Raises:
+        TypeError: for a non-Generator ``rng``, non-int ``vendor_count`` or non-DataFrame
+            tables.
+        ValueError: for invalid tables, a negative ``vendor_count``, or payment amounts
+            with no spread.
+        InsufficientDataError: if there are fewer than 30 payments, fewer invoiced
+            vendors than ``vendor_count``, or no purchase orders.
+    """
+    require_generator(rng)
+    require_count("vendor_count", vendor_count)
+    _validate_inputs(purchase_orders, invoices, payments, employees)
+    statistics = log_amount_statistics(payments["amount"])
+    distribution = outlier_amount_distribution(statistics)
+
+    eligible_vendor_ids = _invoiced_vendor_ids(invoices)
+    if vendor_count > len(eligible_vendor_ids):
+        raise InsufficientDataError(
+            f"cannot inject {vendor_count} outlier vendors: dataset has only "
+            f"{len(eligible_vendor_ids)} vendors with invoices"
+        )
+    if vendor_count > 0 and purchase_orders.empty:
+        raise InsufficientDataError("cannot inject vendor outliers: dataset has no purchase orders")
+
+    vendor_ids = [
+        eligible_vendor_ids[int(position)]
+        for position in np.sort(
+            rng.choice(len(eligible_vendor_ids), size=vendor_count, replace=False)
+        )
+    ]
+    low, high = OUTLIER_TRANSACTIONS_PER_VENDOR_RANGE
+    transactions_per_vendor = rng.integers(low, high + 1, size=vendor_count)
+    total = int(transactions_per_vendor.sum())
+    outlier_amounts = sample_amounts(rng, total, distribution)
+
+    invoice_numbering = _InvoiceNumbering(invoices)
+    po_ids = iter(next_sequential_ids(PURCHASE_ORDER_ID_PREFIX, purchase_orders["po_id"], total))
+    invoice_ids = iter(next_sequential_ids(INVOICE_ID_PREFIX, invoices["invoice_id"], total))
+    payment_ids = iter(next_sequential_ids(PAYMENT_ID_PREFIX, payments["payment_id"], total))
+    employee_ids = employees["employee_id"].to_numpy(dtype=object)
+    amounts_paise = iter(np.round(outlier_amounts * 100).astype(np.int64))
+
+    new_purchase_orders, new_invoices, new_payments, ground_truth_rows = [], [], [], []
+    scenario_ids = _scenario_ids(VENDOR_OUTLIER, vendor_count)
+    for index, scenario_id in enumerate(scenario_ids):
+        vendor_id = vendor_ids[index]
+        ground_truth_rows.append(
+            _ground_truth_row(scenario_id, "vendor", vendor_id, VENDOR_OUTLIER, False)
+        )
+        for _ in range(int(transactions_per_vendor[index])):
+            amount_paise = int(next(amounts_paise))
+            billed_fraction = rng.uniform(MIN_BILLED_FRACTION, MAX_BILLED_FRACTION)
+            approved_paise = max(amount_paise, math.ceil(amount_paise / billed_fraction))
+            po_id, invoice_id, payment_id = next(po_ids), next(invoice_ids), next(payment_ids)
+
+            purchase_order, invoice = _new_po_and_invoice(
+                rng,
+                po_id=po_id,
+                invoice_id=invoice_id,
+                invoice_number=invoice_numbering.next(vendor_id),
+                vendor_id=vendor_id,
+                approved_paise=approved_paise,
+                invoice_paise=amount_paise,
+                po_period=_po_period(purchase_orders),
+            )
+            paid_at = sample_payment_times(rng, np.array([invoice["invoice_date"]]))[0]
+            creator_ids, approver_ids = pick_creators_and_approvers(rng, employee_ids, 1)
+
+            new_purchase_orders.append(purchase_order)
+            new_invoices.append(invoice)
+            new_payments.append(
+                _payment_row(
+                    payment_id=payment_id,
+                    invoice_id=invoice_id,
+                    vendor_id=vendor_id,
+                    amount_paise=amount_paise,
+                    approver_id=approver_ids[0],
+                    creator_id=creator_ids[0],
+                    paid_at=paid_at,
+                )
+            )
+            for entity_type, entity_id in (
+                ("purchase_order", po_id),
+                ("invoice", invoice_id),
+                ("payment", payment_id),
+            ):
+                ground_truth_rows.append(
+                    _ground_truth_row(scenario_id, entity_type, entity_id, VENDOR_OUTLIER, True)
+                )
+
+    combined_pos, combined_invoices, combined_payments = _combine_all(
+        purchase_orders, invoices, payments, new_purchase_orders, new_invoices, new_payments
+    )
+    return ScenarioResult(
+        purchase_orders=combined_pos,
+        invoices=combined_invoices,
+        payments=combined_payments,
+        ground_truth=_ground_truth_frame(ground_truth_rows),
+        metadata=ScenarioMetadata(
+            anomaly_type=VENDOR_OUTLIER,
+            requested_count=vendor_count,
+            injected_count=vendor_count,
+            scenario_ids=scenario_ids,
+            parameters={
+                "population_median_log_amount": statistics.median_log,
+                "population_robust_sigma": statistics.robust_sigma,
+                "outlier_robust_z_range": [OUTLIER_MIN_ROBUST_Z, OUTLIER_MAX_ROBUST_Z],
+                "outlier_median_robust_z": OUTLIER_MEDIAN_ROBUST_Z,
+                "outlier_amount_minimum": distribution.minimum,
+                "outlier_amount_maximum": distribution.maximum,
+                "transactions_per_vendor_range": list(OUTLIER_TRANSACTIONS_PER_VENDOR_RANGE),
             },
         ),
     )
