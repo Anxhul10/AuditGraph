@@ -87,8 +87,9 @@ behind it.
 
 AuditGraph is in **early development**. The deterministic audit pipeline runs end to end
 on synthetic data: generate, validate, load into DuckDB, run six rules, and show findings
-with evidence through the API and a basic web page. Graph analysis, case management and
-the AI investigator do not exist yet.
+with evidence through the API and a basic web page. Vendor graph analysis runs as library
+code, and cases with human review are available through the API. The AI investigator does
+not exist yet.
 
 | Component | Status |
 |-----------|--------|
@@ -98,11 +99,11 @@ the AI investigator do not exist yet.
 | Synthetic data generator: six anomaly scenarios and two vendor-relationship patterns | Done |
 | Validation and loading into DuckDB | Done |
 | Deterministic audit rules (six) and audit engine | Done |
-| Entity resolution and graph analysis | Not started (relationship patterns are injected but not detected) |
+| Entity resolution and graph analysis | Done as library code (`src/graph/`); not yet exposed through the API |
 | Evaluation against ground truth | Done for the development split; test split pending |
-| Cases and reviews in SQLite | Not started |
+| Cases and human review in SQLite | Done: cases, finding assignment, per-finding review workflow, append-only review and audit history |
 | AI investigator and verifier | Not started |
-| FastAPI service | Partial: `GET /health`, `POST /audit/runs`; no authentication |
+| FastAPI service | Partial: health, audit runs, cases, reviews and case history; no authentication |
 | React frontend | Partial: one findings page; no dashboard |
 | Docker / Docker Compose | Not started |
 
