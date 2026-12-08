@@ -17,8 +17,17 @@ Integrity:
 * ``audit_history`` is append-only: this module has no way to change or remove entries,
   and database triggers abort any ``UPDATE`` or ``DELETE`` on it as a backstop.
 
-Review decisions describe the reviewer's conclusion about a *concern*; nothing here labels
-anything as fraud.
+Human review - every finding in a case has a review status, starting at ``open``. A
+reviewer changes it by recording a review: a new, append-only row in ``reviews`` naming the
+reviewer, the previous and new status, a comment and the time. The current status is the
+latest review's; earlier reviews are never changed (triggers abort ``UPDATE``/``DELETE`` on
+``reviews`` as on ``audit_history``). Only the moves in ``ALLOWED_TRANSITIONS`` are
+accepted, and a review must name the status the reviewer saw, so concurrent reviewers
+cannot silently overwrite each other's decisions.
+
+Nothing here changes a review status automatically, and no status means fraud:
+``confirmed_concern`` records that a person confirmed the control concern a finding
+raised, which is a matter for further investigation, not a fraud determination.
 """
 
 import json
@@ -44,11 +53,25 @@ class CaseStatus(StrEnum):
     CLOSED = "closed"
 
 
-class ReviewDecision(StrEnum):
-    CONCERN_UPHELD = "concern_upheld"
-    DISMISSED = "dismissed"
-    NEEDS_INFORMATION = "needs_information"
-    ESCALATED = "escalated"
+class ReviewStatus(StrEnum):
+    """Review status of one finding within a case, set only by human reviewers."""
+
+    OPEN = "open"
+    UNDER_REVIEW = "under_review"
+    CONFIRMED_CONCERN = "confirmed_concern"
+    FALSE_POSITIVE = "false_positive"
+    CLOSED = "closed"
+
+
+ALLOWED_TRANSITIONS: dict[ReviewStatus, frozenset[ReviewStatus]] = {
+    ReviewStatus.OPEN: frozenset({ReviewStatus.UNDER_REVIEW}),
+    ReviewStatus.UNDER_REVIEW: frozenset(
+        {ReviewStatus.OPEN, ReviewStatus.CONFIRMED_CONCERN, ReviewStatus.FALSE_POSITIVE}
+    ),
+    ReviewStatus.CONFIRMED_CONCERN: frozenset({ReviewStatus.UNDER_REVIEW, ReviewStatus.CLOSED}),
+    ReviewStatus.FALSE_POSITIVE: frozenset({ReviewStatus.UNDER_REVIEW, ReviewStatus.CLOSED}),
+    ReviewStatus.CLOSED: frozenset({ReviewStatus.UNDER_REVIEW}),
+}
 
 
 class HistoryAction(StrEnum):
@@ -63,7 +86,7 @@ def _sql_values(values: type[StrEnum]) -> str:
 
 
 _CASE_STATUSES = _sql_values(CaseStatus)
-_REVIEW_DECISIONS = _sql_values(ReviewDecision)
+_REVIEW_STATUSES = _sql_values(ReviewStatus)
 _HISTORY_ACTIONS = _sql_values(HistoryAction)
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
@@ -99,7 +122,9 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             case_id     TEXT NOT NULL REFERENCES cases (case_id) ON DELETE RESTRICT,
             finding_id  TEXT,
             reviewer    TEXT NOT NULL CHECK (length(reviewer) > 0),
-            decision    TEXT NOT NULL CHECK (decision IN ({_REVIEW_DECISIONS})),
+            decision    TEXT NOT NULL CHECK (decision IN (
+                'concern_upheld', 'dismissed', 'needs_information', 'escalated'
+            )),
             comment     TEXT NOT NULL,
             reviewed_at TEXT NOT NULL,
             FOREIGN KEY (case_id, finding_id)
@@ -127,6 +152,35 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         BEGIN SELECT RAISE(ABORT, 'audit_history is append-only'); END;
         """,
     ),
+    (
+        2,
+        f"""
+        DROP INDEX reviews_by_case;
+        DROP TABLE reviews;
+
+        CREATE TABLE reviews (
+            review_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            case_id          TEXT NOT NULL REFERENCES cases (case_id) ON DELETE RESTRICT,
+            finding_id       TEXT NOT NULL,
+            reviewer         TEXT NOT NULL CHECK (length(reviewer) > 0),
+            previous_status  TEXT NOT NULL CHECK (previous_status IN ({_REVIEW_STATUSES})),
+            decision         TEXT NOT NULL CHECK (decision IN ({_REVIEW_STATUSES})),
+            comment          TEXT NOT NULL CHECK (length(comment) > 0),
+            reviewed_at      TEXT NOT NULL,
+            CHECK (decision <> previous_status),
+            FOREIGN KEY (case_id, finding_id)
+                REFERENCES case_findings (case_id, finding_id) ON DELETE RESTRICT
+        );
+
+        CREATE INDEX reviews_by_finding ON reviews (case_id, finding_id, review_id);
+
+        CREATE TRIGGER reviews_no_update BEFORE UPDATE ON reviews
+        BEGIN SELECT RAISE(ABORT, 'reviews are append-only'); END;
+
+        CREATE TRIGGER reviews_no_delete BEFORE DELETE ON reviews
+        BEGIN SELECT RAISE(ABORT, 'reviews are append-only'); END;
+        """,
+    ),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 APPLICATION_TABLES: frozenset[str] = frozenset(
@@ -138,12 +192,32 @@ class SchemaVersionError(RuntimeError):
     """The database was created by a newer version of this code."""
 
 
+class MigrationError(RuntimeError):
+    """An existing database holds data that a migration cannot carry over safely."""
+
+
 class CaseNotFoundError(LookupError):
     pass
 
 
 class CaseClosedError(ValueError):
     pass
+
+
+class FindingNotInCaseError(LookupError):
+    pass
+
+
+class ReviewTransitionError(ValueError):
+    """The requested review decision is not an allowed move from the current status."""
+
+
+class StaleReviewStatusError(ValueError):
+    """The finding's status changed since the reviewer looked at it."""
+
+
+class CaseNotResolvedError(ValueError):
+    """A case cannot be closed while some of its findings are not closed."""
 
 
 @dataclass(frozen=True)
@@ -163,15 +237,17 @@ class CaseFindingRecord:
     finding: Finding
     added_by: str
     added_at: datetime
+    review_status: ReviewStatus
 
 
 @dataclass(frozen=True)
 class ReviewRecord:
     review_id: int
     case_id: str
-    finding_id: str | None
+    finding_id: str
     reviewer: str
-    decision: ReviewDecision
+    previous_status: ReviewStatus
+    decision: ReviewStatus
     comment: str
     reviewed_at: datetime
 
@@ -287,6 +363,9 @@ class ApplicationDatabase:
             if version <= current:
                 continue
             with self._transaction() as connection:
+                precondition = MIGRATION_PRECONDITIONS.get(version)
+                if precondition is not None:
+                    precondition(connection)
                 for statement in _split_statements(script):
                     connection.execute(statement)
                 connection.execute(f"PRAGMA user_version = {version}")
@@ -381,6 +460,17 @@ class ApplicationDatabase:
                 occurred_at=now,
             )
 
+    def _case_finding_row(
+        self, connection: sqlite3.Connection, case_id: str, finding_id: str
+    ) -> sqlite3.Row:
+        row = connection.execute(
+            "SELECT * FROM case_findings WHERE case_id = ? AND finding_id = ?",
+            (case_id, finding_id),
+        ).fetchone()
+        if row is None:
+            raise FindingNotInCaseError(f"finding {finding_id} is not part of case {case_id}")
+        return row
+
     def _set_status(
         self,
         connection: sqlite3.Connection,
@@ -453,35 +543,68 @@ class ApplicationDatabase:
             self._insert_findings(connection, case, findings, actor, now)
             connection.execute("UPDATE cases SET updated_at = ? WHERE case_id = ?", (now, case_id))
 
+    def _review_status(
+        self, connection: sqlite3.Connection, case_id: str, finding_id: str
+    ) -> ReviewStatus:
+        row = connection.execute(
+            "SELECT decision FROM reviews WHERE case_id = ? AND finding_id = ? "
+            "ORDER BY review_id DESC LIMIT 1",
+            (case_id, finding_id),
+        ).fetchone()
+        return ReviewStatus.OPEN if row is None else ReviewStatus(row["decision"])
+
     def record_review(
         self,
         case_id: str,
+        finding_id: str,
         *,
         reviewer: str,
-        decision: ReviewDecision,
-        comment: str = "",
-        finding_id: str | None = None,
+        decision: ReviewStatus,
+        comment: str,
+        expected_status: ReviewStatus,
     ) -> int:
-        """Record a human review of a case (or one of its findings).
+        """Record a reviewer's decision on one finding of a case; return the review ID.
 
-        An open case moves to ``in_review``. Raises ``CaseClosedError`` for a closed case
-        and ``sqlite3.IntegrityError`` if ``finding_id`` is not part of the case.
+        ``expected_status`` is the status the reviewer saw. The first review of an open
+        case moves the case to ``in_review``.
+
+        Raises:
+            CaseNotFoundError, FindingNotInCaseError: for unknown records.
+            CaseClosedError: if the case is closed.
+            StaleReviewStatusError: if the finding's status is no longer ``expected_status``.
+            ReviewTransitionError: if ``decision`` is not allowed from the current status.
+            ValueError: for blank reviewer or comment, or an unknown status.
         """
         reviewer = _require_text("reviewer", reviewer)
-        decision = ReviewDecision(decision)
-        if not isinstance(comment, str):
-            raise TypeError("comment must be text")
+        comment = _require_text("comment", comment)
+        decision = ReviewStatus(decision)
+        expected_status = ReviewStatus(expected_status)
         now = self._now()
         with self._transaction() as connection:
             case = self._case_row(connection, case_id)
             if case["status"] == CaseStatus.CLOSED.value:
                 raise CaseClosedError(f"case {case_id} is closed")
+            self._case_finding_row(connection, case_id, finding_id)
+            current = self._review_status(connection, case_id, finding_id)
+            if current is not expected_status:
+                raise StaleReviewStatusError(
+                    f"finding {finding_id} is {current.value}, not {expected_status.value}; "
+                    "reload it before recording a decision"
+                )
+            if decision not in ALLOWED_TRANSITIONS[current]:
+                allowed = sorted(status.value for status in ALLOWED_TRANSITIONS[current])
+                raise ReviewTransitionError(
+                    f"finding {finding_id} cannot move from {current.value} to "
+                    f"{decision.value}; allowed: {allowed}"
+                )
             cursor = connection.execute(
-                "INSERT INTO reviews (case_id, finding_id, reviewer, decision, comment, "
-                "reviewed_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (case_id, finding_id, reviewer, decision.value, comment, now),
+                "INSERT INTO reviews (case_id, finding_id, reviewer, previous_status, decision, "
+                "comment, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (case_id, finding_id, reviewer, current.value, decision.value, comment, now),
             )
-            review_id = int(cursor.lastrowid or 0)
+            if cursor.lastrowid is None:
+                raise RuntimeError("SQLite did not report the new review's ID")
+            review_id = int(cursor.lastrowid)
             self._history(
                 connection,
                 case_id=case_id,
@@ -489,9 +612,14 @@ class ApplicationDatabase:
                 actor=reviewer,
                 entity_type="review",
                 entity_id=str(review_id),
-                details={"decision": decision.value, "finding_id": finding_id},
+                details={
+                    "finding_id": finding_id,
+                    "from": current.value,
+                    "to": decision.value,
+                },
                 occurred_at=now,
             )
+            connection.execute("UPDATE cases SET updated_at = ? WHERE case_id = ?", (now, case_id))
             if case["status"] == CaseStatus.OPEN.value:
                 self._set_status(
                     connection, case, CaseStatus.IN_REVIEW, reviewer, now, "first review"
@@ -499,6 +627,10 @@ class ApplicationDatabase:
         return review_id
 
     def close_case(self, case_id: str, *, actor: str, reason: str) -> None:
+        """Close a case once a reviewer has closed every one of its findings.
+
+        Raises ``CaseNotResolvedError`` while any finding is not ``closed``.
+        """
         actor = _require_text("actor", actor)
         reason = _require_text("reason", reason)
         now = self._now()
@@ -506,6 +638,19 @@ class ApplicationDatabase:
             case = self._case_row(connection, case_id)
             if case["status"] == CaseStatus.CLOSED.value:
                 raise CaseClosedError(f"case {case_id} is already closed")
+            unresolved = [
+                row["finding_id"]
+                for row in connection.execute(
+                    "SELECT finding_id FROM case_findings WHERE case_id = ? ORDER BY finding_id",
+                    (case_id,),
+                ).fetchall()
+                if self._review_status(connection, case_id, row["finding_id"])
+                is not ReviewStatus.CLOSED
+            ]
+            if unresolved:
+                raise CaseNotResolvedError(
+                    f"case {case_id} has findings that are not closed: {unresolved}"
+                )
             self._set_status(connection, case, CaseStatus.CLOSED, actor, now, reason)
 
     # --- Reads -------------------------------------------------------------------------
@@ -538,22 +683,39 @@ class ApplicationDatabase:
                 finding=Finding.model_validate_json(row["finding_json"]),
                 added_by=row["added_by"],
                 added_at=datetime.fromisoformat(row["added_at"]),
+                review_status=self._review_status(
+                    self.connection, row["case_id"], row["finding_id"]
+                ),
             )
             for row in rows
         ]
 
-    def reviews(self, case_id: str) -> list[ReviewRecord]:
+    def review_status(self, case_id: str, finding_id: str) -> ReviewStatus:
         self._case_row(self.connection, case_id)
-        rows = self.connection.execute(
-            "SELECT * FROM reviews WHERE case_id = ? ORDER BY review_id", (case_id,)
-        ).fetchall()
+        self._case_finding_row(self.connection, case_id, finding_id)
+        return self._review_status(self.connection, case_id, finding_id)
+
+    def reviews(self, case_id: str, finding_id: str | None = None) -> list[ReviewRecord]:
+        """Every review of a case (or of one of its findings), oldest first."""
+        self._case_row(self.connection, case_id)
+        if finding_id is None:
+            rows = self.connection.execute(
+                "SELECT * FROM reviews WHERE case_id = ? ORDER BY review_id", (case_id,)
+            ).fetchall()
+        else:
+            self._case_finding_row(self.connection, case_id, finding_id)
+            rows = self.connection.execute(
+                "SELECT * FROM reviews WHERE case_id = ? AND finding_id = ? ORDER BY review_id",
+                (case_id, finding_id),
+            ).fetchall()
         return [
             ReviewRecord(
                 review_id=row["review_id"],
                 case_id=row["case_id"],
                 finding_id=row["finding_id"],
                 reviewer=row["reviewer"],
-                decision=ReviewDecision(row["decision"]),
+                previous_status=ReviewStatus(row["previous_status"]),
+                decision=ReviewStatus(row["decision"]),
                 comment=row["comment"],
                 reviewed_at=datetime.fromisoformat(row["reviewed_at"]),
             )
@@ -580,6 +742,21 @@ class ApplicationDatabase:
             )
             for row in rows.fetchall()
         ]
+
+
+def _no_version_1_reviews(connection: sqlite3.Connection) -> None:
+    """Migration 2 rebuilds ``reviews``; refuse rather than drop version-1 reviews."""
+    count = connection.execute("SELECT count(*) FROM reviews").fetchone()[0]
+    if count:
+        raise MigrationError(
+            f"the database holds {count} version-1 reviews, whose decisions have no "
+            "equivalent review status; export them before upgrading"
+        )
+
+
+MIGRATION_PRECONDITIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    2: _no_version_1_reviews,
+}
 
 
 def _split_statements(script: str) -> list[str]:

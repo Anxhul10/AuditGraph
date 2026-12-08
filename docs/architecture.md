@@ -34,7 +34,7 @@ flowchart TD
 | AI investigator + deterministic verifier | LLM drafts a case narrative using read-only tools; a deterministic verifier checks each claim against stored evidence. | `src/agents/` |
 | FastAPI | Serve cases, findings, evidence and review actions. | `src/api/` |
 | React dashboard | Display cases, evidence and relationship graphs (ECharts). | separate frontend (later phase) |
-| Human review | A reviewer accepts, rejects or escalates each finding; every decision is recorded. | SQLite via `src/api/` |
+| Human review | A reviewer moves each finding in a case through the review workflow below; every decision is recorded and kept. | SQLite via `src/api/` |
 
 ## DuckDB versus SQLite
 
@@ -59,6 +59,37 @@ The two databases have separate jobs and are never used interchangeably.
 Keeping them separate means analytical data can be dropped and rebuilt without losing
 review history, and review activity never changes the data that findings were derived
 from.
+
+## Human review workflow
+
+Each finding in a case has a review status. It starts at `open` and changes only when a
+person records a review (`POST /cases/{case_id}/findings/{finding_id}/reviews`):
+
+| From | Allowed next statuses |
+|------|-----------------------|
+| `open` | `under_review` |
+| `under_review` | `open`, `confirmed_concern`, `false_positive` |
+| `confirmed_concern` | `under_review`, `closed` |
+| `false_positive` | `under_review`, `closed` |
+| `closed` | `under_review` (reopen) |
+
+- Every review is a new row in `reviews` with the reviewer, previous and new status, a
+  required comment, the server's timestamp, and the case and finding it concerns. The
+  current status is the latest review's. Rows are never updated or deleted (database
+  triggers enforce this, as for `audit_history`), so reopening a finding adds to its
+  history rather than replacing it.
+- A review names the status the reviewer saw (`expected_status`). If another reviewer has
+  changed it since, the request is refused (409) instead of overwriting their decision.
+- A finding reaches `closed` only after a human conclusion (`confirmed_concern` or
+  `false_positive`), and a case can be closed only when all of its findings are closed.
+- Nothing sets a review status automatically: not the audit rules, not risk scores, and
+  not adding findings to a case. There is no fraud status. `confirmed_concern` means a
+  reviewer confirmed the control concern the finding raised; deciding whether anything
+  amounts to fraud is outside this system.
+- Each review and case status change also writes an `audit_history` entry in the same
+  transaction (`GET /cases/{case_id}/history`).
+- Reviewer identity is taken from the request body. There is no authentication yet, so
+  it is recorded as given and not verified.
 
 ## Why audit detection is deterministic
 

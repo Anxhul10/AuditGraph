@@ -386,7 +386,7 @@ def test_case_closed_during_a_request_is_reported_as_a_conflict() -> None:
     # The route checks status first; the storage error covers a close racing the insert.
     error = CaseClosedError("case CASE-000000000000 is closed")
 
-    response = asyncio.run(app_module._case_closed(None, error))  # type: ignore[arg-type]
+    response = asyncio.run(app_module._workflow_conflict(None, error))  # type: ignore[arg-type]
 
     assert response.status_code == 409
     assert json.loads(response.body) == {"detail": "case CASE-000000000000 is closed"}

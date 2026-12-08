@@ -11,15 +11,21 @@ from src.audit.rules.duplicate_invoices import detect_duplicate_invoices
 from src.config import load_rules
 from src.storage import application_db
 from src.storage.application_db import (
+    ALLOWED_TRANSITIONS,
     APPLICATION_TABLES,
     SCHEMA_VERSION,
     ApplicationDatabase,
     CaseClosedError,
     CaseNotFoundError,
+    CaseNotResolvedError,
     CaseStatus,
+    FindingNotInCaseError,
     HistoryAction,
-    ReviewDecision,
+    MigrationError,
+    ReviewStatus,
+    ReviewTransitionError,
     SchemaVersionError,
+    StaleReviewStatusError,
 )
 from tests.unit.rule_fixtures import invoice, load_database
 
@@ -69,12 +75,50 @@ def row_count(db: ApplicationDatabase, table: str) -> int:
     return db.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
 
+# The reviews that take a finding from ``open`` to each status.
+PATH_TO: dict[ReviewStatus, list[ReviewStatus]] = {
+    ReviewStatus.OPEN: [],
+    ReviewStatus.UNDER_REVIEW: [ReviewStatus.UNDER_REVIEW],
+    ReviewStatus.CONFIRMED_CONCERN: [ReviewStatus.UNDER_REVIEW, ReviewStatus.CONFIRMED_CONCERN],
+    ReviewStatus.FALSE_POSITIVE: [ReviewStatus.UNDER_REVIEW, ReviewStatus.FALSE_POSITIVE],
+    ReviewStatus.CLOSED: [
+        ReviewStatus.UNDER_REVIEW,
+        ReviewStatus.CONFIRMED_CONCERN,
+        ReviewStatus.CLOSED,
+    ],
+}
+
+
+def review(
+    db: ApplicationDatabase,
+    case_id: str,
+    finding_id: str,
+    decision: ReviewStatus,
+    *,
+    reviewer: str = "reviewer.r",
+    comment: str = "Checked the invoice copies.",
+) -> int:
+    return db.record_review(
+        case_id,
+        finding_id,
+        reviewer=reviewer,
+        decision=decision,
+        comment=comment,
+        expected_status=db.review_status(case_id, finding_id),
+    )
+
+
+def walk(db: ApplicationDatabase, case_id: str, finding_id: str, target: ReviewStatus) -> None:
+    for decision in PATH_TO[target]:
+        review(db, case_id, finding_id, decision)
+
+
 # --- Schema initialisation ------------------------------------------------------------
 
 
 def test_schema_creates_exactly_the_application_tables(db: ApplicationDatabase) -> None:
     assert db.table_names() == APPLICATION_TABLES
-    assert db.schema_version == SCHEMA_VERSION == 1
+    assert db.schema_version == SCHEMA_VERSION == 2
 
 
 def test_foreign_key_enforcement_is_on(db: ApplicationDatabase) -> None:
@@ -244,71 +288,285 @@ def test_non_finding_objects_are_rejected(db: ApplicationDatabase) -> None:
     assert row_count(db, "cases") == 0
 
 
-# --- Reviews and status ---------------------------------------------------------------
+# --- Human review -------------------------------------------------------------------
 
 
-def test_first_review_moves_case_into_review(
+def test_findings_start_open_without_any_review(
     db: ApplicationDatabase, findings: tuple[Finding, ...]
 ) -> None:
     case_id = new_case(db, findings)
 
+    assert [r.review_status for r in db.case_findings(case_id)] == [ReviewStatus.OPEN] * 2
+    assert db.reviews(case_id) == []
+
+
+def test_review_records_reviewer_decision_comment_time_finding_and_case(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings)
+    finding_id = findings[0].finding_id
+
     review_id = db.record_review(
         case_id,
-        reviewer="reviewer.r",
-        decision=ReviewDecision.NEEDS_INFORMATION,
-        comment="Ask AP for both invoice copies.",
-        finding_id=findings[0].finding_id,
+        finding_id,
+        reviewer="  reviewer.r ",
+        decision=ReviewStatus.UNDER_REVIEW,
+        comment=" Requested both invoice copies from AP. ",
+        expected_status=ReviewStatus.OPEN,
     )
 
-    (review,) = db.reviews(case_id)
-    assert review.review_id == review_id
-    assert review.finding_id == findings[0].finding_id
-    assert review.decision is ReviewDecision.NEEDS_INFORMATION
+    (record,) = db.reviews(case_id)
+    assert record.review_id == review_id
+    assert record.case_id == case_id
+    assert record.finding_id == finding_id
+    assert record.reviewer == "reviewer.r"
+    assert record.previous_status is ReviewStatus.OPEN
+    assert record.decision is ReviewStatus.UNDER_REVIEW
+    assert record.comment == "Requested both invoice copies from AP."
+    assert record.reviewed_at.tzinfo is not None
+    assert db.review_status(case_id, finding_id) is ReviewStatus.UNDER_REVIEW
+    assert db.review_status(case_id, findings[1].finding_id) is ReviewStatus.OPEN
     assert db.get_case(case_id).status is CaseStatus.IN_REVIEW
 
 
-def test_case_level_review_needs_no_finding(db: ApplicationDatabase) -> None:
-    case_id = new_case(db)
+def test_full_lifecycle_keeps_every_review_in_order(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    finding_id = findings[0].finding_id
+    decisions = [
+        ReviewStatus.UNDER_REVIEW,
+        ReviewStatus.FALSE_POSITIVE,
+        ReviewStatus.CLOSED,
+        ReviewStatus.UNDER_REVIEW,  # reopened
+        ReviewStatus.CONFIRMED_CONCERN,
+        ReviewStatus.CLOSED,
+    ]
 
-    db.record_review(case_id, reviewer="reviewer.r", decision="dismissed")  # type: ignore[arg-type]
+    for number, decision in enumerate(decisions):
+        review(db, case_id, finding_id, decision, reviewer=f"reviewer.{number}")
 
-    assert db.reviews(case_id)[0].finding_id is None
+    history = db.reviews(case_id, finding_id)
+    assert [r.decision for r in history] == decisions
+    assert [r.previous_status for r in history] == [ReviewStatus.OPEN, *decisions[:-1]]
+    assert [r.reviewer for r in history] == [f"reviewer.{n}" for n in range(6)]
+    assert db.review_status(case_id, finding_id) is ReviewStatus.CLOSED
+    review_entries = [
+        e for e in db.audit_history(case_id) if e.action is HistoryAction.REVIEW_RECORDED
+    ]
+    assert [(e.details["from"], e.details["to"]) for e in review_entries] == [
+        (r.previous_status.value, r.decision.value) for r in history
+    ]
+    assert [e.entity_id for e in review_entries] == [str(r.review_id) for r in history]
+    assert all(e.details["finding_id"] == finding_id for e in review_entries)
 
 
-def test_review_of_a_finding_outside_the_case_violates_a_foreign_key(
+DISALLOWED = [
+    (current, decision)
+    for current in ReviewStatus
+    for decision in ReviewStatus
+    if decision not in ALLOWED_TRANSITIONS[current]
+]
+
+
+@pytest.mark.parametrize(("current", "decision"), DISALLOWED)
+def test_moves_outside_the_workflow_are_refused_and_store_nothing(
+    db: ApplicationDatabase,
+    findings: tuple[Finding, ...],
+    current: ReviewStatus,
+    decision: ReviewStatus,
+) -> None:
+    case_id = new_case(db, findings[:1])
+    finding_id = findings[0].finding_id
+    walk(db, case_id, finding_id, current)
+    reviews_before, history_before = db.reviews(case_id), db.audit_history(case_id)
+
+    with pytest.raises(ReviewTransitionError, match=f"from {current.value} to {decision.value}"):
+        review(db, case_id, finding_id, decision)
+
+    assert db.reviews(case_id) == reviews_before
+    assert db.audit_history(case_id) == history_before
+
+
+def test_closing_a_finding_needs_a_human_conclusion_first() -> None:
+    reachable_closed_from = {
+        s for s, allowed in ALLOWED_TRANSITIONS.items() if ReviewStatus.CLOSED in allowed
+    }
+
+    assert reachable_closed_from == {ReviewStatus.CONFIRMED_CONCERN, ReviewStatus.FALSE_POSITIVE}
+
+
+def test_no_review_status_is_a_fraud_verdict() -> None:
+    assert not [status for status in ReviewStatus if "fraud" in status.value]
+
+
+def test_stale_expected_status_is_refused_so_decisions_are_not_overwritten(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    finding_id = findings[0].finding_id
+    walk(db, case_id, finding_id, ReviewStatus.UNDER_REVIEW)
+    review(db, case_id, finding_id, ReviewStatus.CONFIRMED_CONCERN, reviewer="first")
+
+    # A second reviewer, still looking at "under_review", tries to mark it a false positive.
+    with pytest.raises(StaleReviewStatusError, match="is confirmed_concern, not under_review"):
+        db.record_review(
+            case_id,
+            finding_id,
+            reviewer="second",
+            decision=ReviewStatus.FALSE_POSITIVE,
+            comment="Looks fine to me.",
+            expected_status=ReviewStatus.UNDER_REVIEW,
+        )
+
+    assert db.review_status(case_id, finding_id) is ReviewStatus.CONFIRMED_CONCERN
+    assert [r.reviewer for r in db.reviews(case_id)][-1] == "first"
+
+
+def test_review_of_a_finding_outside_the_case_is_not_found(
     db: ApplicationDatabase, findings: tuple[Finding, ...]
 ) -> None:
     case_id = new_case(db, findings[:1])
 
-    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+    with pytest.raises(FindingNotInCaseError, match=findings[1].finding_id):
         db.record_review(
             case_id,
+            findings[1].finding_id,
             reviewer="r",
-            decision=ReviewDecision.DISMISSED,
-            finding_id=findings[1].finding_id,
+            decision=ReviewStatus.UNDER_REVIEW,
+            comment="c",
+            expected_status=ReviewStatus.OPEN,
         )
+    with pytest.raises(FindingNotInCaseError):
+        db.reviews(case_id, findings[1].finding_id)
+    with pytest.raises(FindingNotInCaseError):
+        db.review_status(case_id, findings[1].finding_id)
 
-    assert db.reviews(case_id) == []
     assert db.get_case(case_id).status is CaseStatus.OPEN
 
 
-def test_invalid_review_decision_is_rejected(db: ApplicationDatabase) -> None:
+def test_review_of_an_unknown_case_is_not_found(db: ApplicationDatabase) -> None:
+    with pytest.raises(CaseNotFoundError):
+        db.record_review(
+            "CASE-000000000000",
+            "F-1",
+            reviewer="r",
+            decision=ReviewStatus.UNDER_REVIEW,
+            comment="c",
+            expected_status=ReviewStatus.OPEN,
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"reviewer": " "}, ValueError, "reviewer"),
+        ({"comment": ""}, ValueError, "comment"),
+        ({"comment": None}, ValueError, "comment"),
+        ({"decision": "fraud"}, ValueError, "fraud"),
+        ({"decision": "concern_upheld"}, ValueError, "concern_upheld"),
+        ({"expected_status": "pending"}, ValueError, "pending"),
+    ],
+)
+def test_invalid_review_input_is_rejected(
+    db: ApplicationDatabase,
+    findings: tuple[Finding, ...],
+    overrides: dict[str, Any],
+    error: type[Exception],
+    message: str,
+) -> None:
+    case_id = new_case(db, findings[:1])
+    arguments: dict[str, Any] = {
+        "reviewer": "r",
+        "decision": ReviewStatus.UNDER_REVIEW,
+        "comment": "c",
+        "expected_status": ReviewStatus.OPEN,
+    } | overrides
+
+    with pytest.raises(error, match=message):
+        db.record_review(case_id, findings[0].finding_id, **arguments)
+
+    assert db.reviews(case_id) == []
+
+
+def test_reviews_cannot_be_updated_or_deleted(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CONFIRMED_CONCERN)
+
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        db.connection.execute("UPDATE reviews SET decision = 'false_positive'")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        db.connection.execute("DELETE FROM reviews")
+    assert row_count(db, "reviews") == 2
+
+
+def test_adding_findings_never_creates_a_review_decision(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CONFIRMED_CONCERN)
+
+    db.add_findings(case_id, findings[1:], actor="auditor.b")
+
+    statuses = {r.finding.finding_id: r.review_status for r in db.case_findings(case_id)}
+    assert statuses == {
+        findings[0].finding_id: ReviewStatus.CONFIRMED_CONCERN,
+        findings[1].finding_id: ReviewStatus.OPEN,
+    }
+    assert {r.reviewer for r in db.reviews(case_id)} == {"reviewer.r"}
+
+
+def test_reviews_can_be_read_per_finding(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings)
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.FALSE_POSITIVE)
+    walk(db, case_id, findings[1].finding_id, ReviewStatus.UNDER_REVIEW)
+
+    assert len(db.reviews(case_id)) == 3
+    assert len(db.reviews(case_id, findings[0].finding_id)) == 2
+    assert len(db.reviews(case_id, findings[1].finding_id)) == 1
+
+
+# --- Closing cases --------------------------------------------------------------------
+
+
+def test_case_closes_only_when_every_finding_is_closed(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings)
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CLOSED)
+    walk(db, case_id, findings[1].finding_id, ReviewStatus.FALSE_POSITIVE)
+
+    with pytest.raises(CaseNotResolvedError, match=findings[1].finding_id):
+        db.close_case(case_id, actor="manager.m", reason="Done.")
+    assert db.get_case(case_id).status is CaseStatus.IN_REVIEW
+
+    review(db, case_id, findings[1].finding_id, ReviewStatus.CLOSED)
+    db.close_case(case_id, actor="manager.m", reason="Duplicate payment recovered.")
+
+    assert db.get_case(case_id).status is CaseStatus.CLOSED
+
+
+def test_case_without_findings_can_be_closed(db: ApplicationDatabase) -> None:
     case_id = new_case(db)
 
-    with pytest.raises(ValueError, match="fraud"):
-        db.record_review(case_id, reviewer="r", decision="fraud")  # type: ignore[arg-type]
+    db.close_case(case_id, actor="manager.m", reason="Opened in error.")
+
+    assert db.get_case(case_id).status is CaseStatus.CLOSED
 
 
 def test_closed_case_accepts_no_more_reviews_or_findings(
     db: ApplicationDatabase, findings: tuple[Finding, ...]
 ) -> None:
     case_id = new_case(db, findings[:1])
-    db.record_review(case_id, reviewer="r", decision=ReviewDecision.CONCERN_UPHELD)
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CLOSED)
     db.close_case(case_id, actor="manager.m", reason="Duplicate payment recovered.")
 
-    assert db.get_case(case_id).status is CaseStatus.CLOSED
     with pytest.raises(CaseClosedError):
-        db.record_review(case_id, reviewer="r", decision=ReviewDecision.DISMISSED)
+        review(db, case_id, findings[0].finding_id, ReviewStatus.UNDER_REVIEW)
     with pytest.raises(CaseClosedError):
         db.add_findings(case_id, findings[1:], actor="a")
     with pytest.raises(CaseClosedError, match="already closed"):
@@ -323,7 +581,10 @@ def test_every_operation_is_recorded_in_order(
 ) -> None:
     case_id = new_case(db, findings[:1])
     db.add_findings(case_id, findings[1:], actor="auditor.b")
-    db.record_review(case_id, reviewer="reviewer.r", decision=ReviewDecision.ESCALATED)
+    review(db, case_id, findings[0].finding_id, ReviewStatus.UNDER_REVIEW)
+    review(db, case_id, findings[0].finding_id, ReviewStatus.FALSE_POSITIVE)
+    review(db, case_id, findings[0].finding_id, ReviewStatus.CLOSED)
+    walk(db, case_id, findings[1].finding_id, ReviewStatus.CLOSED)
     db.close_case(case_id, actor="manager.m", reason="Escalated to internal audit.")
 
     history = db.audit_history(case_id)
@@ -334,18 +595,18 @@ def test_every_operation_is_recorded_in_order(
         HistoryAction.FINDING_ADDED,
         HistoryAction.REVIEW_RECORDED,
         HistoryAction.STATUS_CHANGED,
+        *[HistoryAction.REVIEW_RECORDED] * 5,
         HistoryAction.STATUS_CHANGED,
     ]
     assert [e.actor for e in history] == [
         "auditor.a",
         "auditor.a",
         "auditor.b",
-        "reviewer.r",
-        "reviewer.r",
+        *["reviewer.r"] * 7,
         "manager.m",
     ]
     assert history[4].details == {"from": "open", "to": "in_review", "reason": "first review"}
-    assert history[5].details["reason"] == "Escalated to internal audit."
+    assert history[-1].details["reason"] == "Escalated to internal audit."
     times = [entry.occurred_at for entry in history]
     assert times == sorted(times)
     assert all(t.tzinfo is not None for t in times)
@@ -430,24 +691,106 @@ def test_default_clock_records_utc_times() -> None:
     assert before - timedelta(seconds=5) <= created <= datetime.now(UTC)
 
 
-def test_comment_must_be_text(db: ApplicationDatabase) -> None:
-    case_id = new_case(db)
-
-    with pytest.raises(TypeError, match="comment must be text"):
-        db.record_review(case_id, reviewer="r", decision=ReviewDecision.DISMISSED, comment=None)  # type: ignore[arg-type]
-
-
 def test_later_reviews_keep_the_case_in_review_without_new_status_entries(
-    db: ApplicationDatabase,
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
 ) -> None:
-    case_id = new_case(db)
-    db.record_review(case_id, reviewer="r1", decision=ReviewDecision.NEEDS_INFORMATION)
-    db.record_review(case_id, reviewer="r2", decision=ReviewDecision.CONCERN_UPHELD)
+    case_id = new_case(db, findings[:1])
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CONFIRMED_CONCERN)
 
     assert db.get_case(case_id).status is CaseStatus.IN_REVIEW
     actions = [entry.action for entry in db.audit_history(case_id)]
     assert actions.count(HistoryAction.STATUS_CHANGED) == 1
     assert actions.count(HistoryAction.REVIEW_RECORDED) == 2
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO reviews (case_id, finding_id, reviewer, previous_status, decision, comment, "
+        "reviewed_at) VALUES (:case, :finding, 'r', 'open', 'fraud', 'c', 't')",
+        "INSERT INTO reviews (case_id, finding_id, reviewer, previous_status, decision, comment, "
+        "reviewed_at) VALUES (:case, :finding, 'r', 'open', 'open', 'c', 't')",
+        "INSERT INTO reviews (case_id, finding_id, reviewer, previous_status, decision, comment, "
+        "reviewed_at) VALUES (:case, :finding, 'r', 'open', 'under_review', '', 't')",
+    ],
+    ids=["unknown-status", "no-op", "empty-comment"],
+)
+def test_review_check_constraints(
+    db: ApplicationDatabase, findings: tuple[Finding, ...], statement: str
+) -> None:
+    case_id = new_case(db, findings[:1])
+
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        db.connection.execute(statement, {"case": case_id, "finding": findings[0].finding_id})
+
+
+def test_review_insert_must_report_its_id(
+    monkeypatch: pytest.MonkeyPatch, db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    real = db.connection
+
+    class NoRowId:
+        def execute(self, sql: str, *args: Any) -> Any:
+            cursor = real.execute(sql, *args)
+            if sql.startswith("INSERT INTO reviews"):
+
+                class Cursor:
+                    lastrowid = None
+
+                return Cursor()
+            return cursor
+
+    monkeypatch.setattr(ApplicationDatabase, "connection", property(lambda self: NoRowId()))
+
+    with pytest.raises(RuntimeError, match="new review's ID"):
+        review(db, case_id, findings[0].finding_id, ReviewStatus.UNDER_REVIEW)
+    monkeypatch.undo()
+    assert db.reviews(case_id) == []
+
+
+# --- Migration from schema version 1 --------------------------------------------------
+
+
+def version_1_database(path: Path, *, with_review: bool) -> None:
+    connection = sqlite3.connect(path, isolation_level=None)
+    for statement in application_db._split_statements(application_db.MIGRATIONS[0][1]):
+        connection.execute(statement)
+    connection.execute("PRAGMA user_version = 1")
+    connection.execute(
+        "INSERT INTO cases VALUES ('CASE-aaaaaaaaaaaa', 'd', 't', 'open', 'a', "
+        "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+    )
+    if with_review:
+        connection.execute(
+            "INSERT INTO reviews (case_id, finding_id, reviewer, decision, comment, reviewed_at) "
+            "VALUES ('CASE-aaaaaaaaaaaa', NULL, 'r', 'dismissed', '', 'x')"
+        )
+    connection.close()
+
+
+def test_version_1_database_without_reviews_is_upgraded(tmp_path: Path) -> None:
+    path = tmp_path / "app.sqlite"
+    version_1_database(path, with_review=False)
+
+    with ApplicationDatabase.open(path) as database:
+        assert database.schema_version == SCHEMA_VERSION == 2
+        assert database.get_case("CASE-aaaaaaaaaaaa").title == "t"
+        columns = {row[1] for row in database.connection.execute("PRAGMA table_info(reviews)")}
+        assert {"previous_status", "decision"} <= columns
+
+
+def test_version_1_reviews_are_never_dropped_by_the_upgrade(tmp_path: Path) -> None:
+    path = tmp_path / "app.sqlite"
+    version_1_database(path, with_review=True)
+
+    with pytest.raises(MigrationError, match="1 version-1 reviews"):
+        ApplicationDatabase.open(path)
+
+    connection = sqlite3.connect(path)
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert connection.execute("SELECT decision FROM reviews").fetchall() == [("dismissed",)]
+    connection.close()
 
 
 def test_foreign_keys_must_be_enforceable(monkeypatch: pytest.MonkeyPatch) -> None:

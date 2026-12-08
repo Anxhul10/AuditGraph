@@ -1,4 +1,4 @@
-"""FastAPI application: health check and on-demand deterministic audit runs.
+"""FastAPI application: health check, deterministic audit runs, cases and human review.
 
 No authentication yet and no AI. Create the app with
 ``create_app(ApiSettings(...))``; ``app`` below reads its settings from the environment
@@ -17,7 +17,14 @@ from src.audit.dataset import DatasetContextError
 from src.audit.engine import AuditConsistencyError, RuleExecutionError
 from src.generate.scenarios import InsufficientDataError
 from src.ingestion.validation import DatasetValidationError
-from src.storage.application_db import CaseClosedError, CaseNotFoundError
+from src.storage.application_db import (
+    CaseClosedError,
+    CaseNotFoundError,
+    CaseNotResolvedError,
+    FindingNotInCaseError,
+    ReviewTransitionError,
+    StaleReviewStatusError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +52,11 @@ async def _rule_failed(request: Request, error: Exception) -> JSONResponse:
     )
 
 
-async def _case_not_found(request: Request, error: Exception) -> JSONResponse:
+async def _not_found(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(error)})
 
 
-async def _case_closed(request: Request, error: Exception) -> JSONResponse:
+async def _workflow_conflict(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(error)})
 
 
@@ -79,8 +86,12 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     application.include_router(health.router)
     application.include_router(audit.router)
     application.include_router(cases.router)
-    application.add_exception_handler(CaseNotFoundError, _case_not_found)
-    application.add_exception_handler(CaseClosedError, _case_closed)
+    application.add_exception_handler(CaseNotFoundError, _not_found)
+    application.add_exception_handler(FindingNotInCaseError, _not_found)
+    application.add_exception_handler(CaseClosedError, _workflow_conflict)
+    application.add_exception_handler(ReviewTransitionError, _workflow_conflict)
+    application.add_exception_handler(StaleReviewStatusError, _workflow_conflict)
+    application.add_exception_handler(CaseNotResolvedError, _workflow_conflict)
     application.add_exception_handler(sqlite3.IntegrityError, _integrity_error)
     application.add_exception_handler(DatasetValidationError, _unprocessable_dataset)
     application.add_exception_handler(InsufficientDataError, _unprocessable_dataset)
