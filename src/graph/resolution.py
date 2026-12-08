@@ -11,15 +11,18 @@ text. The key is for *comparing* names only:
 
 Normalization steps, in order:
 
-1. Unicode NFKC normalization (full-width and compatibility characters become their
+1. Decorative symbols (Unicode category "other symbol", e.g. ``™``, ``®``, ``©``) become
+   spaces. This happens first because step 2 would otherwise turn ``™`` into the
+   letters ``TM``.
+2. Unicode NFKC normalization (full-width and compatibility characters become their
    plain forms).
-2. Accents are removed (``Café`` -> ``cafe``).
-3. Case folding (``ß`` -> ``ss``), stronger than lower-casing.
-4. ``&`` becomes `` and ``.
-5. Apostrophes and full stops are removed without a space, so abbreviations collapse:
+3. Accents are removed (``Café`` -> ``cafe``).
+4. Case folding (``ß`` -> ``ss``), stronger than lower-casing.
+5. ``&`` becomes `` and ``.
+6. Apostrophes and full stops are removed without a space, so abbreviations collapse:
    ``L.L.P.`` -> ``llp``, ``Patel's`` -> ``patels``.
-6. Every other punctuation mark or symbol becomes a space.
-7. Runs of whitespace become one space; leading and trailing spaces are removed.
+7. Every other punctuation mark or symbol becomes a space.
+8. Runs of whitespace become one space; leading and trailing spaces are removed.
 
 Missing input (``None``, pandas NA/NaT, NaN, empty or whitespace-only text) and names
 made of punctuation only normalize to ``None`` (a missing value in ``normalize_vendors``
@@ -69,7 +72,8 @@ def normalize_vendor_name(name: object) -> str | None:
     if not isinstance(name, str):
         raise TypeError(f"vendor name must be text, got {type(name).__name__}")
 
-    text = unicodedata.normalize("NFKC", name)
+    text = "".join(" " if unicodedata.category(char) == "So" else char for char in name)
+    text = unicodedata.normalize("NFKC", text)
     text = _strip_accents(text).casefold()
     text = text.replace("&", " and ")
     text = APOSTROPHES_AND_FULL_STOPS.sub("", text)
