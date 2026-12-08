@@ -1,21 +1,23 @@
 """FastAPI application: health check and on-demand deterministic audit runs.
 
-No authentication yet, no case management and no AI. Create the app with
+No authentication yet and no AI. Create the app with
 ``create_app(ApiSettings(...))``; ``app`` below reads its settings from the environment
 (see ``src.api.settings``).
 """
 
 import logging
+import sqlite3
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from src.api.routes import audit, health
+from src.api.routes import audit, cases, health
 from src.api.settings import ApiSettings
 from src.audit.dataset import DatasetContextError
 from src.audit.engine import AuditConsistencyError, RuleExecutionError
 from src.generate.scenarios import InsufficientDataError
 from src.ingestion.validation import DatasetValidationError
+from src.storage.application_db import CaseClosedError, CaseNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,29 @@ async def _rule_failed(request: Request, error: Exception) -> JSONResponse:
     )
 
 
+async def _case_not_found(request: Request, error: Exception) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(error)})
+
+
+async def _case_closed(request: Request, error: Exception) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(error)})
+
+
+async def _integrity_error(request: Request, error: Exception) -> JSONResponse:
+    # A concurrent request may assign the same finding between the duplicate check and
+    # the insert; the primary key then rejects it. Other integrity errors are bugs.
+    if "UNIQUE constraint failed" in str(error):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": "the change conflicts with records that already exist"},
+        )
+    logger.error("integrity error", exc_info=error)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "the change violated a data integrity rule"},
+    )
+
+
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
     application = FastAPI(
         title="AuditGraph API",
@@ -53,6 +78,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     application.state.settings = settings or ApiSettings()
     application.include_router(health.router)
     application.include_router(audit.router)
+    application.include_router(cases.router)
+    application.add_exception_handler(CaseNotFoundError, _case_not_found)
+    application.add_exception_handler(CaseClosedError, _case_closed)
+    application.add_exception_handler(sqlite3.IntegrityError, _integrity_error)
     application.add_exception_handler(DatasetValidationError, _unprocessable_dataset)
     application.add_exception_handler(InsufficientDataError, _unprocessable_dataset)
     application.add_exception_handler(DatasetContextError, _unusable_database)

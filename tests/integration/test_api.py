@@ -304,7 +304,13 @@ def test_failing_rule_is_a_server_error_naming_the_rule(
 def test_api_is_small_and_has_no_authentication(client: TestClient) -> None:
     schema = client.get("/openapi.json").json()
 
-    assert set(schema["paths"]) == {"/health", "/audit/runs"}
+    assert set(schema["paths"]) == {
+        "/health",
+        "/audit/runs",
+        "/cases",
+        "/cases/{case_id}",
+        "/cases/{case_id}/findings",
+    }
     assert "securitySchemes" not in schema.get("components", {})
 
 

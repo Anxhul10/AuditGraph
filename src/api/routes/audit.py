@@ -55,14 +55,14 @@ def get_rules(settings: Annotated[ApiSettings, Depends(get_settings)]) -> RulesC
     return load_rules(settings.rules_path)
 
 
-def _audit_generated(seed: int, size: DatasetSize, rules: RulesConfig) -> AuditRunResult:
+def audit_generated_dataset(seed: int, size: DatasetSize, rules: RulesConfig) -> AuditRunResult:
     dataset = generate_dataset(GeneratorConfig(seed=seed, **SIZE_SETTINGS[size]))
     tables = detector_tables_from(dataset.financial)
     del dataset  # ground truth is not used beyond this point
     return run_audit_on_tables(tables, rules)
 
 
-def _audit_database(settings: ApiSettings, rules: RulesConfig) -> AuditRunResult:
+def audit_configured_database(settings: ApiSettings, rules: RulesConfig) -> AuditRunResult:
     if settings.financial_database is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -115,7 +115,7 @@ def run_audit_endpoint(
     if request_body.source is DatasetSource.GENERATED:
         if request_body.seed is None:  # rejected by AuditRunRequest; kept as a safeguard
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "seed is required")
-        result = _audit_generated(request_body.seed, request_body.size, rules)
+        result = audit_generated_dataset(request_body.seed, request_body.size, rules)
     else:
-        result = _audit_database(settings, rules)
+        result = audit_configured_database(settings, rules)
     return _response(result, request_body.source)
