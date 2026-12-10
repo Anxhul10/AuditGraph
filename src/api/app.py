@@ -1,17 +1,23 @@
-"""FastAPI application: health check, deterministic audit runs, cases and human review.
+"""FastAPI application: audit runs, cases, human review, AI investigations and the
+read-only data behind the dashboard.
 
-No authentication yet and no AI. Create the app with
+No authentication yet. The AI investigator only advises: it is configured from
+environment variables (``src.agents.llm``) and never records review decisions. Create the app with
 ``create_app(ApiSettings(...))``; ``app`` below reads its settings from the environment
 (see ``src.api.settings``).
 """
 
 import logging
 import sqlite3
+from collections.abc import Callable
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from src.api.routes import audit, cases, health
+from src.agents.llm import LLMClient, client_from_environment
+from src.agents.tools import InvestigationContextError
+from src.agents.verifier import VerifierContextError
+from src.api.routes import audit, cases, explore, health, investigations
 from src.api.settings import ApiSettings
 from src.audit.dataset import DatasetContextError
 from src.audit.engine import AuditConsistencyError, RuleExecutionError
@@ -22,6 +28,7 @@ from src.storage.application_db import (
     CaseNotFoundError,
     CaseNotResolvedError,
     FindingNotInCaseError,
+    InvestigationNotFoundError,
     ReviewTransitionError,
     StaleReviewStatusError,
 )
@@ -75,7 +82,10 @@ async def _integrity_error(request: Request, error: Exception) -> JSONResponse:
     )
 
 
-def create_app(settings: ApiSettings | None = None) -> FastAPI:
+def create_app(
+    settings: ApiSettings | None = None,
+    llm_client_factory: Callable[[], LLMClient] = client_from_environment,
+) -> FastAPI:
     application = FastAPI(
         title="AuditGraph API",
         description="Runs AuditGraph's deterministic audit rules. Findings are concerns "
@@ -83,11 +93,17 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         version="0.1.0",
     )
     application.state.settings = settings or ApiSettings()
+    application.state.llm_client_factory = llm_client_factory
     application.include_router(health.router)
     application.include_router(audit.router)
     application.include_router(cases.router)
+    application.include_router(investigations.router)
+    application.include_router(explore.router)
     application.add_exception_handler(CaseNotFoundError, _not_found)
     application.add_exception_handler(FindingNotInCaseError, _not_found)
+    application.add_exception_handler(InvestigationNotFoundError, _not_found)
+    application.add_exception_handler(InvestigationContextError, _workflow_conflict)
+    application.add_exception_handler(VerifierContextError, _workflow_conflict)
     application.add_exception_handler(CaseClosedError, _workflow_conflict)
     application.add_exception_handler(ReviewTransitionError, _workflow_conflict)
     application.add_exception_handler(StaleReviewStatusError, _workflow_conflict)

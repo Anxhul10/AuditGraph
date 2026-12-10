@@ -33,7 +33,7 @@ flowchart TD
 | Findings and evidence | Store each finding with its rule ID, parameters, and the record IDs and values it rests on. | `src/storage/` |
 | AI investigator + deterministic verifier | LLM drafts a case narrative using read-only tools; a deterministic verifier checks each claim against stored evidence. | `src/agents/` |
 | FastAPI | Serve cases, findings, evidence and review actions. | `src/api/` |
-| React dashboard | Display cases, evidence and relationship graphs (ECharts). | separate frontend (later phase) |
+| React dashboard | Overview, findings explorer, vendor relationship graph (ECharts) and case workspace. Layout components hold no business logic; the frontend draws only relationships the backend supplies. | `frontend/` |
 | Human review | A reviewer moves each finding in a case through the review workflow below; every decision is recorded and kept. | SQLite via `src/api/` |
 
 ## DuckDB versus SQLite
@@ -168,11 +168,51 @@ The planned controls:
      reviewer (for example `review_approval_records`). None changes a review status or
      acts against a vendor or employee.
    - Accusatory wording (such as "fraud" or "kickback") is rejected.
-3. **Deterministic verification.** A verifier written in ordinary code checks each claim
-   against stored evidence. Claims that cannot be matched are flagged or removed before
-   a reviewer sees them.
+3. **Deterministic verification** (`src/agents/verifier.py`). Ordinary code checks each
+   claim against the case's stored findings and the analytical database, and returns
+   verified, rejected and not-verifiable (interpretation) claims separately, each
+   rejection with explicit reasons. A claim is verified only if:
+   - its finding is in scope, and every evidence ID exists and belongs to that finding;
+   - every transaction ID exists and is related to the finding (referenced by it, or
+     one purchase order, invoice or payment link away);
+   - every quoted value equals the named field of a cited record exactly (money in
+     INR), and every derived value equals the finding's stored metric of that name;
+   - every record ID, date and number in the statement is a declared value or appears
+     in the cited records;
+   - its type suits the finding's rule and it cites enough records (two for a
+     relationship).
+
+   The recommended action must be allowed and suit the finding (for example, comparing
+   with a purchase order needs a related one); escalation needs at least one verified
+   claim. The verifier does not judge the statement's wording or the explanations,
+   which stay labelled unverified.
 4. **Human decision.** The reviewer sees verified claims alongside the raw evidence and
    makes the call. AI output is an aid to review, never a verdict.
+
+### Investigation workflow (`src/agents/investigator.py`)
+
+For one finding in a case, the investigator calls the read-only tools itself (finding,
+evidence, related transactions, and the named vendors' details and relationships), sends
+their masked, bounded output to the model in a single request, and validates the JSON
+reply against `InvestigatorResponse`. The model is never given tools, SQL or write
+access. Replies with extra fields (such as a review decision or `verified: true`), about
+another finding, or otherwise malformed are not used. Provider configuration lives in
+`src/agents/llm.py` and comes only from environment variables (`GROQ_API_KEY`, ...).
+
+Every run, including provider failures and malformed replies, is stored append-only in
+the SQLite `investigations` table with an `audit_history` entry. A run never changes a
+finding's review status.
+
+### Reports (`src/agents/report.py`)
+
+A report is built from the stored finding, the tool data the model saw, the model's
+response and the verifier's report, and nothing else, so the same inputs always give
+the same JSON and Markdown (its `report_id` is a digest of the inputs). Verified facts
+list their supporting evidence and transactions; AI interpretation, explanations and the
+recommendation rationale are labelled unverified; rejected and unsupported claims are
+listed with the verifier's reasons. The recommended action is presented as a suggestion,
+with the decision left to a human reviewer, and the rendered report is checked never to
+call an anomaly confirmed fraud. Model text is escaped so it cannot add links or HTML.
 
 This keeps the AI layer useful for summarising and connecting findings while making sure
 every statement shown to a reviewer can be traced to a record.

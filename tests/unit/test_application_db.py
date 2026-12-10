@@ -21,6 +21,7 @@ from src.storage.application_db import (
     CaseStatus,
     FindingNotInCaseError,
     HistoryAction,
+    InvestigationNotFoundError,
     MigrationError,
     ReviewStatus,
     ReviewTransitionError,
@@ -118,7 +119,7 @@ def walk(db: ApplicationDatabase, case_id: str, finding_id: str, target: ReviewS
 
 def test_schema_creates_exactly_the_application_tables(db: ApplicationDatabase) -> None:
     assert db.table_names() == APPLICATION_TABLES
-    assert db.schema_version == SCHEMA_VERSION == 2
+    assert db.schema_version == SCHEMA_VERSION == 3
 
 
 def test_foreign_key_enforcement_is_on(db: ApplicationDatabase) -> None:
@@ -625,7 +626,7 @@ def test_audit_history_cannot_be_updated_or_deleted(db: ApplicationDatabase) -> 
 def test_application_api_offers_no_way_to_change_history() -> None:
     public = {name for name in dir(ApplicationDatabase) if not name.startswith("_")}
 
-    assert not {name for name in public if "history" in name} - {"audit_history"}
+    assert not {name for name in public if "history" in name} - {"audit_history", "recent_history"}
     assert not {name for name in public if name.startswith(("delete", "update", "remove"))}
 
 
@@ -774,7 +775,7 @@ def test_version_1_database_without_reviews_is_upgraded(tmp_path: Path) -> None:
     version_1_database(path, with_review=False)
 
     with ApplicationDatabase.open(path) as database:
-        assert database.schema_version == SCHEMA_VERSION == 2
+        assert database.schema_version == SCHEMA_VERSION == 3
         assert database.get_case("CASE-aaaaaaaaaaaa").title == "t"
         columns = {row[1] for row in database.connection.execute("PRAGMA table_info(reviews)")}
         assert {"previous_status", "decision"} <= columns
@@ -806,3 +807,195 @@ def test_foreign_keys_must_be_enforceable(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(RuntimeError, match="foreign-key enforcement"):
         ApplicationDatabase(NoForeignKeys(), "fake")  # type: ignore[arg-type]
+
+
+# --- Investigations and summaries (schema version 3) ---------------------------------
+
+
+def record(db: ApplicationDatabase, case_id: str, finding_id: str, **overrides: Any) -> str:
+    arguments: dict[str, Any] = {
+        "requested_by": "auditor.a",
+        "status": "completed",
+        "provider": "groq",
+        "model": "test-model",
+        "prompt_version": "investigator-v1",
+        "error": None,
+        "result": {"report": {"report_id": "RPT-1"}},
+    } | overrides
+    return db.record_investigation(case_id, finding_id, **arguments)
+
+
+def test_investigations_are_stored_and_listed_newest_first(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings)
+    first_id = record(db, case_id, findings[0].finding_id)
+    second_id = record(
+        db,
+        case_id,
+        findings[1].finding_id,
+        status="provider_error",
+        error="the groq API failed (HTTP 500)",
+        result={},
+    )
+
+    listed = db.investigations(case_id)
+    assert [i.investigation_id for i in listed] == [second_id, first_id]
+    assert [i.investigation_id for i in db.investigations(case_id, findings[0].finding_id)] == [
+        first_id
+    ]
+    stored = db.get_investigation(case_id, first_id)
+    assert stored.result == {"report": {"report_id": "RPT-1"}}
+    assert stored.error is None and stored.created_at.tzinfo is not None
+    assert first_id.startswith("IR-")
+
+
+def test_investigations_are_recorded_in_history_without_touching_reviews(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+
+    investigation_id = record(db, case_id, findings[0].finding_id, requested_by="auditor.b")
+
+    entry = db.audit_history(case_id)[-1]
+    assert (entry.action, entry.actor, entry.entity_id) == (
+        HistoryAction.INVESTIGATION_RECORDED,
+        "auditor.b",
+        investigation_id,
+    )
+    assert db.reviews(case_id) == []
+    assert db.review_status(case_id, findings[0].finding_id) is ReviewStatus.OPEN
+    assert db.get_case(case_id).status is CaseStatus.OPEN
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"status": "verified"}, "unknown investigation status"),
+        ({"status": "completed", "error": "x"}, "only failed"),
+        ({"status": "provider_error", "error": None}, "only failed"),
+        ({"requested_by": " "}, "requested_by"),
+        ({"model": ""}, "model"),
+    ],
+)
+def test_invalid_investigations_are_refused(
+    db: ApplicationDatabase,
+    findings: tuple[Finding, ...],
+    overrides: dict[str, Any],
+    message: str,
+) -> None:
+    case_id = new_case(db, findings[:1])
+
+    with pytest.raises(ValueError, match=message):
+        record(db, case_id, findings[0].finding_id, **overrides)
+
+    assert db.investigations(case_id) == []
+
+
+def test_investigation_needs_the_finding_in_an_open_case(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+
+    with pytest.raises(FindingNotInCaseError):
+        record(db, case_id, findings[1].finding_id)
+    with pytest.raises(InvestigationNotFoundError):
+        db.get_investigation(case_id, "IR-000000000000")
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.CLOSED)
+    db.close_case(case_id, actor="manager.m", reason="Done.")
+    with pytest.raises(CaseClosedError):
+        record(db, case_id, findings[0].finding_id)
+
+
+def test_investigations_cannot_be_updated_or_deleted(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings[:1])
+    record(db, case_id, findings[0].finding_id)
+
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        db.connection.execute("UPDATE investigations SET status = 'completed'")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        db.connection.execute("DELETE FROM investigations")
+
+
+def test_cases_can_be_listed_by_finding(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    first = new_case(db, findings[:1])
+    second = new_case(db, findings)
+
+    assert [c.case_id for c in db.list_cases(findings[0].finding_id)] == [first, second]
+    assert [c.case_id for c in db.list_cases(findings[1].finding_id)] == [second]
+    assert db.list_cases("F-unknown") == []
+
+
+def test_review_status_counts_cover_every_case_finding(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    case_id = new_case(db, findings)
+    walk(db, case_id, findings[0].finding_id, ReviewStatus.FALSE_POSITIVE)
+
+    counts = db.review_status_counts()
+
+    assert counts[ReviewStatus.FALSE_POSITIVE] == 1
+    assert counts[ReviewStatus.OPEN] == 1
+    assert sum(counts.values()) == 2
+    assert set(counts) == set(ReviewStatus)
+
+
+def test_recent_history_is_newest_first_and_bounded(
+    db: ApplicationDatabase, findings: tuple[Finding, ...]
+) -> None:
+    new_case(db, findings)
+
+    recent = db.recent_history(2)
+
+    assert [e.history_id for e in recent] == [3, 2]
+    for bad in (0, 501, True, "5"):
+        with pytest.raises(ValueError, match="limit"):
+            db.recent_history(bad)  # type: ignore[arg-type]
+
+
+def test_version_2_database_keeps_its_history_through_the_upgrade(
+    tmp_path: Path, findings: tuple[Finding, ...]
+) -> None:
+    path = tmp_path / "app.sqlite"
+    connection = sqlite3.connect(path, isolation_level=None)
+    for _, script in application_db.MIGRATIONS[:2]:
+        for statement in application_db._split_statements(script):
+            connection.execute(statement)
+    connection.execute("PRAGMA user_version = 2")
+    connection.execute(
+        "INSERT INTO cases VALUES ('CASE-aaaaaaaaaaaa', 'd', 't', 'open', 'a', "
+        "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+    )
+    for history_id in (5, 9):
+        connection.execute(
+            "INSERT INTO audit_history VALUES (?, 'CASE-aaaaaaaaaaaa', 'case_created', 'a', "
+            "'case', 'CASE-aaaaaaaaaaaa', '{}', '2026-01-01T00:00:00+00:00')",
+            (history_id,),
+        )
+    connection.close()
+
+    with ApplicationDatabase.open(path) as database:
+        assert database.schema_version == 3
+        assert [e.history_id for e in database.audit_history()] == [5, 9]
+        new_id = database.create_case(title="t", dataset_id="d", created_by="a")
+        assert database.audit_history(new_id)[0].history_id == 10
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            database.connection.execute("DELETE FROM audit_history")
+
+
+def test_file_database_can_be_used_from_another_thread(tmp_path: Path) -> None:
+    # FastAPI opens the per-request connection in one worker thread and may run the
+    # endpoint in another; that must not fail.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ApplicationDatabase.open(tmp_path / "app.sqlite") as database:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            case_id = pool.submit(
+                database.create_case, title="t", dataset_id="d", created_by="a"
+            ).result()
+
+        assert database.get_case(case_id).title == "t"

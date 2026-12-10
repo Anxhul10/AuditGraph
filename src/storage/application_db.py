@@ -79,15 +79,21 @@ class HistoryAction(StrEnum):
     FINDING_ADDED = "finding_added"
     REVIEW_RECORDED = "review_recorded"
     STATUS_CHANGED = "status_changed"
+    INVESTIGATION_RECORDED = "investigation_recorded"
 
 
 def _sql_values(values: type[StrEnum]) -> str:
     return ", ".join(f"'{member.value}'" for member in values)
 
 
-_CASE_STATUSES = _sql_values(CaseStatus)
 _REVIEW_STATUSES = _sql_values(ReviewStatus)
 _HISTORY_ACTIONS = _sql_values(HistoryAction)
+# Value lists exactly as migration 1 created them; a migration never changes once released.
+_V1_CASE_STATUSES = "'open', 'in_review', 'closed'"
+_V1_HISTORY_ACTIONS = "'case_created', 'finding_added', 'review_recorded', 'status_changed'"
+INVESTIGATION_STATUSES: frozenset[str] = frozenset(
+    {"completed", "provider_error", "malformed_response"}
+)
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (
@@ -97,7 +103,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             case_id     TEXT PRIMARY KEY,
             dataset_id  TEXT NOT NULL CHECK (length(dataset_id) > 0),
             title       TEXT NOT NULL CHECK (length(title) > 0),
-            status      TEXT NOT NULL CHECK (status IN ({_CASE_STATUSES})),
+            status      TEXT NOT NULL CHECK (status IN ({_V1_CASE_STATUSES})),
             created_by  TEXT NOT NULL CHECK (length(created_by) > 0),
             created_at  TEXT NOT NULL,
             updated_at  TEXT NOT NULL
@@ -134,7 +140,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         CREATE TABLE audit_history (
             history_id    INTEGER PRIMARY KEY AUTOINCREMENT,
             case_id       TEXT REFERENCES cases (case_id) ON DELETE RESTRICT,
-            action        TEXT NOT NULL CHECK (action IN ({_HISTORY_ACTIONS})),
+            action        TEXT NOT NULL CHECK (action IN ({_V1_HISTORY_ACTIONS})),
             actor         TEXT NOT NULL CHECK (length(actor) > 0),
             entity_type   TEXT NOT NULL,
             entity_id     TEXT NOT NULL,
@@ -181,10 +187,69 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         BEGIN SELECT RAISE(ABORT, 'reviews are append-only'); END;
         """,
     ),
+    (
+        3,
+        f"""
+        CREATE TABLE investigations (
+            investigation_id  TEXT PRIMARY KEY,
+            case_id           TEXT NOT NULL REFERENCES cases (case_id) ON DELETE RESTRICT,
+            finding_id        TEXT NOT NULL,
+            requested_by      TEXT NOT NULL CHECK (length(requested_by) > 0),
+            status            TEXT NOT NULL CHECK (status IN (
+                'completed', 'provider_error', 'malformed_response'
+            )),
+            provider          TEXT NOT NULL,
+            model             TEXT NOT NULL,
+            prompt_version    TEXT NOT NULL,
+            error             TEXT,
+            result_json       TEXT NOT NULL CHECK (json_valid(result_json)),
+            created_at        TEXT NOT NULL,
+            CHECK ((status = 'completed') = (error IS NULL)),
+            FOREIGN KEY (case_id, finding_id)
+                REFERENCES case_findings (case_id, finding_id) ON DELETE RESTRICT
+        );
+
+        CREATE INDEX investigations_by_case ON investigations (case_id, created_at);
+
+        CREATE TRIGGER investigations_no_update BEFORE UPDATE ON investigations
+        BEGIN SELECT RAISE(ABORT, 'investigations are append-only'); END;
+
+        CREATE TRIGGER investigations_no_delete BEFORE DELETE ON investigations
+        BEGIN SELECT RAISE(ABORT, 'investigations are append-only'); END;
+
+        -- SQLite cannot change a CHECK constraint, so audit_history is rebuilt to accept
+        -- the new action. Every row is copied with its history_id; nothing is deleted
+        -- (DROP TABLE does not fire the append-only DELETE trigger).
+        CREATE TABLE audit_history_v3 (
+            history_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+            case_id       TEXT REFERENCES cases (case_id) ON DELETE RESTRICT,
+            action        TEXT NOT NULL CHECK (action IN ({_HISTORY_ACTIONS})),
+            actor         TEXT NOT NULL CHECK (length(actor) > 0),
+            entity_type   TEXT NOT NULL,
+            entity_id     TEXT NOT NULL,
+            details_json  TEXT NOT NULL CHECK (json_valid(details_json)),
+            occurred_at   TEXT NOT NULL
+        );
+
+        INSERT INTO audit_history_v3 SELECT * FROM audit_history ORDER BY history_id;
+
+        DROP TABLE audit_history;
+
+        ALTER TABLE audit_history_v3 RENAME TO audit_history;
+
+        CREATE INDEX audit_history_by_case ON audit_history (case_id, history_id);
+
+        CREATE TRIGGER audit_history_no_update BEFORE UPDATE ON audit_history
+        BEGIN SELECT RAISE(ABORT, 'audit_history is append-only'); END;
+
+        CREATE TRIGGER audit_history_no_delete BEFORE DELETE ON audit_history
+        BEGIN SELECT RAISE(ABORT, 'audit_history is append-only'); END;
+        """,
+    ),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 APPLICATION_TABLES: frozenset[str] = frozenset(
-    {"cases", "case_findings", "reviews", "audit_history"}
+    {"cases", "case_findings", "reviews", "audit_history", "investigations"}
 )
 
 
@@ -205,6 +270,10 @@ class CaseClosedError(ValueError):
 
 
 class FindingNotInCaseError(LookupError):
+    pass
+
+
+class InvestigationNotFoundError(LookupError):
     pass
 
 
@@ -250,6 +319,21 @@ class ReviewRecord:
     decision: ReviewStatus
     comment: str
     reviewed_at: datetime
+
+
+@dataclass(frozen=True)
+class InvestigationRecord:
+    investigation_id: str
+    case_id: str
+    finding_id: str
+    requested_by: str
+    status: str
+    provider: str
+    model: str
+    prompt_version: str
+    error: str | None
+    result: dict[str, Any]
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -312,7 +396,12 @@ class ApplicationDatabase:
             raise FileNotFoundError(
                 f"directory for application database does not exist: {path.parent}"
             )
-        return cls(sqlite3.connect(path, isolation_level=None), str(path), clock)
+        # One connection serves one caller at a time, but web frameworks may open it in
+        # one worker thread and use it in another (FastAPI runs a request's dependency
+        # and endpoint on different threadpool threads), so the thread check is off.
+        # Never share one ApplicationDatabase between concurrent requests.
+        connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        return cls(connection, str(path), clock)
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -667,9 +756,36 @@ class ApplicationDatabase:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
-    def list_cases(self) -> list[CaseRecord]:
-        rows = self.connection.execute("SELECT case_id FROM cases ORDER BY created_at, case_id")
+    def list_cases(self, finding_id: str | None = None) -> list[CaseRecord]:
+        """All cases, oldest first; with ``finding_id``, only cases containing it."""
+        if finding_id is None:
+            rows = self.connection.execute("SELECT case_id FROM cases ORDER BY created_at, case_id")
+        else:
+            rows = self.connection.execute(
+                "SELECT cases.case_id FROM cases JOIN case_findings USING (case_id) "
+                "WHERE case_findings.finding_id = ? ORDER BY cases.created_at, cases.case_id",
+                (finding_id,),
+            )
         return [self.get_case(row["case_id"]) for row in rows.fetchall()]
+
+    def review_status_counts(self) -> dict[ReviewStatus, int]:
+        """How many case findings are in each review status, across all cases."""
+        counts = dict.fromkeys(ReviewStatus, 0)
+        rows = self.connection.execute(
+            "SELECT case_id, finding_id FROM case_findings ORDER BY case_id, finding_id"
+        ).fetchall()
+        for row in rows:
+            counts[self._review_status(self.connection, row["case_id"], row["finding_id"])] += 1
+        return counts
+
+    def recent_history(self, limit: int) -> list[HistoryEntry]:
+        """The newest ``limit`` audit-history entries across all cases, newest first."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer between 1 and 500")
+        rows = self.connection.execute(
+            "SELECT * FROM audit_history ORDER BY history_id DESC LIMIT ?", (limit,)
+        )
+        return [_history_entry(row) for row in rows.fetchall()]
 
     def case_findings(self, case_id: str) -> list[CaseFindingRecord]:
         self._case_row(self.connection, case_id)
@@ -729,19 +845,129 @@ class ApplicationDatabase:
             rows = self.connection.execute(
                 "SELECT * FROM audit_history WHERE case_id = ? ORDER BY history_id", (case_id,)
             )
-        return [
-            HistoryEntry(
-                history_id=row["history_id"],
-                case_id=row["case_id"],
-                action=HistoryAction(row["action"]),
-                actor=row["actor"],
-                entity_type=row["entity_type"],
-                entity_id=row["entity_id"],
-                details=json.loads(row["details_json"]),
-                occurred_at=datetime.fromisoformat(row["occurred_at"]),
+        return [_history_entry(row) for row in rows.fetchall()]
+
+    # --- Investigations -----------------------------------------------------------------
+
+    def record_investigation(
+        self,
+        case_id: str,
+        finding_id: str,
+        *,
+        requested_by: str,
+        status: str,
+        provider: str,
+        model: str,
+        prompt_version: str,
+        error: str | None,
+        result: dict[str, Any],
+    ) -> str:
+        """Store one AI investigation run (append-only) and return its ID.
+
+        Recording an investigation never changes a review status or the case.
+        """
+        requested_by = _require_text("requested_by", requested_by)
+        if status not in INVESTIGATION_STATUSES:
+            raise ValueError(f"unknown investigation status {status!r}")
+        if (status == "completed") != (error is None):
+            raise ValueError("only failed investigations carry an error, and they must")
+        investigation_id = f"IR-{uuid.uuid4().hex[:12]}"
+        now = self._now()
+        with self._transaction() as connection:
+            case = self._case_row(connection, case_id)
+            if case["status"] == CaseStatus.CLOSED.value:
+                raise CaseClosedError(f"case {case_id} is closed")
+            self._case_finding_row(connection, case_id, finding_id)
+            connection.execute(
+                "INSERT INTO investigations (investigation_id, case_id, finding_id, "
+                "requested_by, status, provider, model, prompt_version, error, result_json, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    investigation_id,
+                    case_id,
+                    finding_id,
+                    requested_by,
+                    status,
+                    _require_text("provider", provider),
+                    _require_text("model", model),
+                    _require_text("prompt_version", prompt_version),
+                    error,
+                    json.dumps(result, sort_keys=True),
+                    now,
+                ),
             )
-            for row in rows.fetchall()
-        ]
+            self._history(
+                connection,
+                case_id=case_id,
+                action=HistoryAction.INVESTIGATION_RECORDED,
+                actor=requested_by,
+                entity_type="investigation",
+                entity_id=investigation_id,
+                details={"finding_id": finding_id, "status": status, "model": model},
+                occurred_at=now,
+            )
+        return investigation_id
+
+    def investigations(
+        self, case_id: str, finding_id: str | None = None
+    ) -> list[InvestigationRecord]:
+        """A case's investigations (optionally for one finding), newest first."""
+        self._case_row(self.connection, case_id)
+        if finding_id is None:
+            rows = self.connection.execute(
+                "SELECT * FROM investigations WHERE case_id = ? "
+                "ORDER BY created_at DESC, investigation_id",
+                (case_id,),
+            )
+        else:
+            self._case_finding_row(self.connection, case_id, finding_id)
+            rows = self.connection.execute(
+                "SELECT * FROM investigations WHERE case_id = ? AND finding_id = ? "
+                "ORDER BY created_at DESC, investigation_id",
+                (case_id, finding_id),
+            )
+        return [_investigation(row) for row in rows.fetchall()]
+
+    def get_investigation(self, case_id: str, investigation_id: str) -> InvestigationRecord:
+        self._case_row(self.connection, case_id)
+        row = self.connection.execute(
+            "SELECT * FROM investigations WHERE case_id = ? AND investigation_id = ?",
+            (case_id, investigation_id),
+        ).fetchone()
+        if row is None:
+            raise InvestigationNotFoundError(
+                f"investigation {investigation_id} does not exist in case {case_id}"
+            )
+        return _investigation(row)
+
+
+def _history_entry(row: sqlite3.Row) -> HistoryEntry:
+    return HistoryEntry(
+        history_id=row["history_id"],
+        case_id=row["case_id"],
+        action=HistoryAction(row["action"]),
+        actor=row["actor"],
+        entity_type=row["entity_type"],
+        entity_id=row["entity_id"],
+        details=json.loads(row["details_json"]),
+        occurred_at=datetime.fromisoformat(row["occurred_at"]),
+    )
+
+
+def _investigation(row: sqlite3.Row) -> InvestigationRecord:
+    return InvestigationRecord(
+        investigation_id=row["investigation_id"],
+        case_id=row["case_id"],
+        finding_id=row["finding_id"],
+        requested_by=row["requested_by"],
+        status=row["status"],
+        provider=row["provider"],
+        model=row["model"],
+        prompt_version=row["prompt_version"],
+        error=row["error"],
+        result=json.loads(row["result_json"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
 
 
 def _no_version_1_reviews(connection: sqlite3.Connection) -> None:

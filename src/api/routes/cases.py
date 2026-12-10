@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
 from src.api.routes.audit import (
     audit_configured_database,
@@ -100,8 +100,13 @@ def create_case(body: CreateCaseRequest, database: Database) -> CaseResponse:
 
 
 @router.get("", response_model=list[CaseResponse])
-def list_cases(database: Database) -> list[CaseResponse]:
-    return [_case_response(database, case) for case in database.list_cases()]
+def list_cases(
+    database: Database,
+    finding_id: Annotated[
+        str | None, Query(min_length=1, max_length=128, description="Only cases holding it")
+    ] = None,
+) -> list[CaseResponse]:
+    return [_case_response(database, case) for case in database.list_cases(finding_id)]
 
 
 @router.get(

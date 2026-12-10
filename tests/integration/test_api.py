@@ -314,6 +314,14 @@ def test_api_is_small_and_has_no_authentication(client: TestClient) -> None:
         "/cases/{case_id}/reviews",
         "/cases/{case_id}/close",
         "/cases/{case_id}/history",
+        "/cases/{case_id}/findings/{finding_id}/investigations",
+        "/cases/{case_id}/investigations",
+        "/cases/{case_id}/investigations/{investigation_id}",
+        "/cases/{case_id}/investigations/{investigation_id}/report.md",
+        "/findings/{finding_id}/transactions",
+        "/graph/vendor-relationships",
+        "/activity",
+        "/reviews/summary",
     }
     assert "securitySchemes" not in schema.get("components", {})
 

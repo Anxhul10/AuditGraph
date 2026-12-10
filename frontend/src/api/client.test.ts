@@ -120,3 +120,76 @@ describe("ApiError.unreachable", () => {
     expect(new ApiError("x", status).unreachable).toBe(expected);
   });
 });
+
+describe("ApiClient dashboard endpoints", () => {
+  it("builds dataset queries for generated and configured data", async () => {
+    const { datasetQuery } = await import("./client");
+    expect(datasetQuery({ source: "generated", seed: 7 })).toBe("source=generated&seed=7&size=small");
+    expect(datasetQuery({ source: "database" })).toBe("source=database");
+  });
+
+  it("requests related transactions with an encoded finding ID and a limit", async () => {
+    const body = { finding_id: "F/1", dataset_id: "d", purchase_orders: {}, invoices: {}, payments: {} };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, body));
+    const client = new ApiClient("/api", fetchMock);
+
+    await client.findingTransactions({ source: "generated", seed: 7, size: "small" }, "F/1", 50);
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/findings/F%2F1/transactions?source=generated&seed=7&size=small&limit=50",
+    );
+  });
+
+  it("filters cases by finding and records reviews as JSON", async () => {
+    const review = { review_id: 1, decision: "under_review" };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, []))
+      .mockResolvedValueOnce(jsonResponse(201, review));
+    const client = new ApiClient("/api", fetchMock);
+
+    await client.listCases("F-1");
+    await client.recordReview("CASE-1", "F-1", {
+      reviewer: "r",
+      decision: "under_review",
+      expected_status: "open",
+      comment: "c",
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/cases?finding_id=F-1");
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe("/api/cases/CASE-1/findings/F-1/reviews");
+    expect(JSON.parse(init.body as string)).toEqual({
+      reviewer: "r",
+      decision: "under_review",
+      expected_status: "open",
+      comment: "c",
+    });
+  });
+
+  it("runs investigations with the dataset and requester", async () => {
+    const created = { investigation_id: "IR-1", finding_id: "F-1", status: "completed", created_at: "x", report: null };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(201, created));
+    const client = new ApiClient("/api", fetchMock);
+
+    await client.runInvestigation("CASE-1", "F-1", { source: "database" }, "auditor.a");
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/cases/CASE-1/findings/F-1/investigations");
+    expect(JSON.parse(init.body as string)).toEqual({
+      dataset: { source: "database" },
+      requested_by: "auditor.a",
+    });
+    expect(client.reportMarkdownUrl("CASE-1", "IR-1")).toBe("/api/cases/CASE-1/investigations/IR-1/report.md");
+  });
+
+  it.each([
+    ["listCases", [{ case_id: "C" }]],
+    ["listCases", { not: "a list" }],
+    ["reviewSummary", { finding_review_status_counts: {} }],
+  ] as const)("rejects unexpected %s responses", async (method, body) => {
+    const client = new ApiClient("/api", vi.fn().mockResolvedValue(jsonResponse(200, body)));
+
+    await expect((client[method] as () => Promise<unknown>)()).rejects.toThrow(/unexpected/);
+  });
+});

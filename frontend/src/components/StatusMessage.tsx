@@ -25,7 +25,7 @@ export function ErrorState({
 }: {
   title: string;
   message: string;
-  onRetry?: () => void;
+  onRetry?: (() => void) | undefined;
 }) {
   return (
     <div className="status status--error" role="alert">

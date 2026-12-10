@@ -11,7 +11,7 @@ arguments through ``call``; everything else is enforced here:
   types (no coercion of ``"5"`` to ``5``), malformed identifiers and out-of-range limits
   are rejected with ``InvalidToolArgumentsError``.
 * **No SQL from callers.** Tools run only the fixed, parameterised ``SELECT`` statements
-  in ``_SQL``; identifiers are bound as parameters.
+  in ``_SQL`` and ``src.agents.records``; identifiers are bound as parameters.
 * **Read-only.** No tool writes to DuckDB, SQLite or the graph. Open the analytical
   database with ``read_only=True`` in production; the tools never need more.
 * **Scope.** A tool can read only the findings in scope, the vendors those findings name,
@@ -33,9 +33,7 @@ arguments through ``call``; everything else is enforced here:
 Findings are anomalies for human review, not fraud determinations, and results say so.
 """
 
-import hashlib
 import json
-import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -46,10 +44,12 @@ from typing import Annotated, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from src.agents.records import TRANSACTION_TABLES, related_transactions
 from src.audit.dataset import current_dataset_id
 from src.audit.models import EntityType, Finding, SourceTable
 from src.graph.builder import EdgeType, NodeType, build_vendor_graph, node_key
-from src.graph.matching import IdentifierType, find_vendor_matches, normalize_identifier
+from src.graph.masking import IdentifierMask
+from src.graph.matching import IdentifierType, find_vendor_matches
 from src.graph.risk_analysis import RelationshipRisk, analyze_relationship_risk
 from src.storage.analytical_db import TABLES_BY_NAME, AnalyticalDatabase
 from src.storage.application_db import ApplicationDatabase
@@ -157,13 +157,6 @@ _SQL: Final[Mapping[str, str]] = MappingProxyType(
         "(SELECT count(*) FROM invoices WHERE vendor_id = $vendor_id) AS invoice_count, "
         "(SELECT count(*) FROM purchase_orders WHERE vendor_id = $vendor_id) "
         "AS purchase_order_count",
-        "pos_of_invoices": "SELECT DISTINCT po_id AS id FROM invoices "
-        "WHERE list_contains($ids, invoice_id)",
-        "invoices_of_pos": "SELECT invoice_id AS id FROM invoices WHERE list_contains($ids, po_id)",
-        "invoices_of_payments": "SELECT DISTINCT invoice_id AS id FROM payments "
-        "WHERE list_contains($ids, payment_id)",
-        "payments_of_invoices": "SELECT payment_id AS id FROM payments "
-        "WHERE list_contains($ids, invoice_id)",
         "purchase_orders": "SELECT po_id, vendor_id, approved_amount, created_at "
         "FROM purchase_orders WHERE list_contains($ids, po_id) ORDER BY po_id",
         "invoices": "SELECT invoice_id, invoice_number, vendor_id, po_id, amount, invoice_date "
@@ -173,13 +166,6 @@ _SQL: Final[Mapping[str, str]] = MappingProxyType(
         "employees": "SELECT employee_id, department FROM employees "
         "WHERE list_contains($ids, employee_id) ORDER BY employee_id",
     }
-)
-
-# Transaction tables in link order, with their ID column and finding entity type.
-_TRANSACTION_TABLES: Final = (
-    (SourceTable.PURCHASE_ORDERS, "po_id", EntityType.PURCHASE_ORDER),
-    (SourceTable.INVOICES, "invoice_id", EntityType.INVOICE),
-    (SourceTable.PAYMENTS, "payment_id", EntityType.PAYMENT),
 )
 
 # --- Results --------------------------------------------------------------------------
@@ -209,53 +195,13 @@ def _page(items: Sequence[Any], *, limit: int, offset: int = 0) -> dict[str, Any
 # --- Identifier masking ---------------------------------------------------------------
 
 
-class _IdentifierMask:
-    """Replaces bank-account and tax-ID values with stable, non-reversible references."""
-
-    def __init__(self, dataset_id: str, vendors: Iterable[Mapping[str, Any]]) -> None:
-        self._dataset_id = dataset_id
-        replacements: dict[str, str] = {}
-        for vendor in vendors:
-            for identifier_type in IdentifierType:
-                raw = vendor[identifier_type.value]
-                normalized = normalize_identifier(raw)
-                if normalized is None:
-                    continue
-                reference = self.reference(identifier_type, normalized)
-                replacements[normalized] = reference
-                replacements[str(raw).strip()] = reference
-        self._replacements = replacements
-        self._pattern = (
-            re.compile(
-                "|".join(re.escape(value) for value in sorted(replacements, key=len, reverse=True))
-            )
-            if replacements
-            else None
-        )
-
-    def reference(self, identifier_type: IdentifierType, normalized: str) -> str:
-        payload = f"{self._dataset_id}|{identifier_type.value}|{normalized}".encode()
-        return f"{identifier_type.value}#{hashlib.sha256(payload).hexdigest()[:12]}"
-
-    def masked(self, identifier_type: IdentifierType, raw: object) -> dict[str, str] | None:
-        normalized = normalize_identifier(raw)
-        if normalized is None:
-            return None
-        return {"ref": self.reference(identifier_type, normalized), "last4": normalized[-4:]}
-
-    def redact(self, text: str) -> str:
-        if self._pattern is None:
-            return text
-        return self._pattern.sub(lambda match: self._replacements[match.group(0)], text)
-
-
 def _bounded_text(text: str) -> str:
     if len(text) <= MAX_TEXT_LENGTH:
         return text
     return text[: MAX_TEXT_LENGTH - len(TRUNCATION_MARK)] + TRUNCATION_MARK
 
 
-def _json_ready(value: Any, mask: _IdentifierMask) -> Any:
+def _json_ready(value: Any, mask: IdentifierMask) -> Any:
     """Convert to JSON types, masking identifiers and bounding every string."""
     if isinstance(value, Enum):
         value = value.value
@@ -320,7 +266,7 @@ class InvestigatorTools:
         self._database = database
 
         tables = {name: database.read_table(name) for name in TABLES_BY_NAME}
-        self._mask = _IdentifierMask(self._dataset_id, tables["vendors"].to_dict("records"))
+        self._mask = IdentifierMask(self._dataset_id, tables["vendors"].to_dict("records"))
         self._graph = build_vendor_graph(
             tables, find_vendor_matches(tables["vendors"], tables["payments"])
         )
@@ -463,12 +409,6 @@ class InvestigatorTools:
             )
         return self._vendor_node(vendor_id)
 
-    def _ids(self, query: str, ids: Iterable[str]) -> set[str]:
-        id_list = sorted(set(ids))
-        if not id_list:
-            return set()
-        return {row["id"] for row in self._database.fetch_records(_SQL[query], {"ids": id_list})}
-
     def _records(self, query: str, ids: Sequence[str]) -> list[dict[str, Any]]:
         if not ids:
             return []
@@ -524,30 +464,12 @@ class InvestigatorTools:
 
     def _get_related_transactions(self, args: RelatedTransactionsArguments) -> dict[str, Any]:
         finding = self._finding(args.finding_id)
-        referenced: dict[SourceTable, set[str]] = {
-            table: set() for table, _, _ in _TRANSACTION_TABLES
-        }
-        for table, _, entity_type in _TRANSACTION_TABLES:
-            referenced[table].update(
-                e.entity_id for e in finding.entities if e.entity_type is entity_type
-            )
-            referenced[table].update(
-                item.source_record_id for item in finding.evidence if item.source_table is table
-            )
-        po_ids = referenced[SourceTable.PURCHASE_ORDERS]
-        invoice_ids = referenced[SourceTable.INVOICES]
-        payment_ids = referenced[SourceTable.PAYMENTS]
-        # One hop along purchase order -> invoice -> payment keys, never chained further.
-        linked = {
-            SourceTable.PURCHASE_ORDERS: self._ids("pos_of_invoices", invoice_ids),
-            SourceTable.INVOICES: self._ids("invoices_of_pos", po_ids)
-            | self._ids("invoices_of_payments", payment_ids),
-            SourceTable.PAYMENTS: self._ids("payments_of_invoices", invoice_ids),
-        }
+        related = related_transactions(self._database, finding)
+        referenced, linked = related.referenced, related.linked
 
         result: dict[str, Any] = {"finding_id": finding.finding_id}
         listed_payments: list[dict[str, Any]] = []
-        for table, id_column, _ in _TRANSACTION_TABLES:
+        for table, id_column, _ in TRANSACTION_TABLES:
             all_ids = sorted(referenced[table] | linked[table])
             records = self._records(table.value, all_ids[: args.limit])
             for record in records:

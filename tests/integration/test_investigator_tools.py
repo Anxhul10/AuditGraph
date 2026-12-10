@@ -40,6 +40,7 @@ from src.audit.models import (
 )
 from src.config import load_rules
 from src.generate.generator import GeneratedDataset, GeneratorConfig, generate_dataset
+from src.graph.masking import IdentifierMask
 from src.ingestion.validation import detector_tables_from
 from src.storage.analytical_db import TABLES_BY_NAME, AnalyticalDatabase
 from src.storage.application_db import ApplicationDatabase, CaseNotFoundError
@@ -698,17 +699,17 @@ def test_shared_identifiers_get_the_same_reference(tools: InvestigatorTools) -> 
 
 
 def test_masking_redacts_raw_and_normalised_spellings() -> None:
-    mask = tools_module._IdentifierMask("d", [{"bank_account": " 1234-5678 ", "tax_id": None}])
+    mask = IdentifierMask("d", [{"bank_account": " 1234-5678 ", "tax_id": None}])
     reference = mask.reference(tools_module.IdentifierType.BANK_ACCOUNT, "12345678")
 
     assert mask.redact("paid to 1234-5678 and 12345678") == f"paid to {reference} and {reference}"
     assert mask.masked(tools_module.IdentifierType.TAX_ID, None) is None
-    assert tools_module._IdentifierMask("d", []).redact("no identifiers") == "no identifiers"
+    assert IdentifierMask("d", []).redact("no identifiers") == "no identifiers"
 
 
 def test_unsupported_result_values_are_an_error() -> None:
     with pytest.raises(TypeError, match="cannot contain object"):
-        tools_module._json_ready({"value": object()}, tools_module._IdentifierMask("d", []))
+        tools_module._json_ready({"value": object()}, IdentifierMask("d", []))
 
 
 def test_refusals_are_tool_request_errors(tools: InvestigatorTools) -> None:
