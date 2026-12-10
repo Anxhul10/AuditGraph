@@ -86,10 +86,10 @@ behind it.
 ## Current development status
 
 AuditGraph is in **early development**. The deterministic audit pipeline runs end to end
-on synthetic data: generate, validate, load into DuckDB, run six rules, and show findings
-with evidence through the API and a basic web page. Vendor graph analysis runs as library
-code, and cases with human review are available through the API. The AI investigator's
-read-only tools exist; no model is connected yet.
+on synthetic data: generate, validate, load into DuckDB, run six rules, and explore
+findings, evidence, related transactions and vendor relationships in a web dashboard.
+Cases support human review decisions and AI investigations (Groq), whose claims are
+checked by a deterministic verifier before they appear as facts in a report.
 
 | Component | Status |
 |-----------|--------|
@@ -99,12 +99,12 @@ read-only tools exist; no model is connected yet.
 | Synthetic data generator: six anomaly scenarios and two vendor-relationship patterns | Done |
 | Validation and loading into DuckDB | Done |
 | Deterministic audit rules (six) and audit engine | Done |
-| Entity resolution and graph analysis | Done as library code (`src/graph/`); not yet exposed through the API |
+| Entity resolution and graph analysis | Done; exposed as a bounded relationship view (`GET /graph/vendor-relationships`) |
 | Evaluation against ground truth | Done for the development split; test split pending |
 | Cases and human review in SQLite | Done: cases, finding assignment, per-finding review workflow, append-only review and audit history |
-| AI investigator and verifier | Partial: allowlisted read-only investigator tools and structured claim models; no LLM or verifier yet |
-| FastAPI service | Partial: health, audit runs, cases, reviews and case history; no authentication |
-| React frontend | Partial: one findings page; no dashboard |
+| AI investigator and verifier | Done for one provider (Groq): read-only tools, structured claims, deterministic verifier, evidence-backed JSON/Markdown reports. Tested with a mocked model only |
+| FastAPI service | Done for current scope: audit runs, cases, reviews, investigations, reports, explorer and graph data; no authentication |
+| React frontend | Done for current scope: overview, findings explorer, vendor graph, case workspace; not yet in CI |
 | Docker / Docker Compose | Not started |
 
 Development-split results on synthetic data are in [docs/benchmark.md](docs/benchmark.md).
@@ -152,9 +152,20 @@ uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000
 Check it with `curl http://127.0.0.1:8000/health`. Interactive API docs are at
 http://127.0.0.1:8000/docs.
 
-By default the API audits datasets it generates from a seed. To also audit a stored
-analytical database, set `AUDITGRAPH_FINANCIAL_DATABASE` to the path of a DuckDB file
-before starting it. Optionally set `AUDITGRAPH_RULES_PATH` to use another rules file.
+By default the API audits datasets it generates from a seed. Optional environment
+variables:
+
+| Variable | Purpose |
+|----------|---------|
+| `AUDITGRAPH_FINANCIAL_DATABASE` | DuckDB file to audit as the "configured database" (opened read-only) |
+| `AUDITGRAPH_APPLICATION_DATABASE` | SQLite file for cases, reviews and investigations; the directory must exist. Without it, case features return 409 |
+| `AUDITGRAPH_RULES_PATH` | Another rules file |
+| `GROQ_API_KEY` | Enables the AI investigator (never commit it; without it, investigations return 503) |
+| `AUDITGRAPH_LLM_MODEL` | Groq model, default `llama-3.3-70b-versatile` |
+| `AUDITGRAPH_LLM_TIMEOUT_SECONDS` | Provider timeout, default 60 |
+
+For example, to enable cases with a local, git-ignored database:
+`AUDITGRAPH_APPLICATION_DATABASE=data/application.sqlite uv run uvicorn src.api.app:app`.
 
 **2. Frontend** on http://localhost:5173:
 
@@ -172,10 +183,21 @@ npm run dev
 - `VITE_DEV_PROXY_TARGET=http://localhost:8000` is where the Vite dev server forwards
   `/api/*`. With the proxy, the backend needs no cross-origin (CORS) setup.
 
-Open http://localhost:5173, enter a seed (for example `7`) and choose **Run audit**. The
-page shows each finding's ID, rule, severity, description and evidence references;
-**Show evidence** lists the quoted record fields and metrics. Ground truth is never sent
-to the browser.
+Open http://localhost:5173, enter a seed (for example `7`) in the header and choose
+**Run audit**. Every page then works on that dataset:
+
+- **Overview**: totals, findings by rule, severity, vendor relationship indicators, and
+  (separately) human review outcomes and recent case activity.
+- **Findings**: filter by rule and severity; open a finding for its evidence, related
+  transactions and the cases that contain it.
+- **Vendor graph**: shared bank accounts, similar names and common approvers as computed
+  by the backend, with confidence and provenance for each connection.
+- **Cases**: the investigation workspace (evidence, AI reports with verified and
+  rejected claims, human review decisions and history). Cases are created through the
+  API (`POST /cases`, `POST /cases/{id}/findings`).
+
+Ground truth is never sent to the browser. There is no sign-in yet: reviewer names are
+recorded as entered.
 
 **Frontend checks:**
 
