@@ -1,0 +1,82 @@
+# Local deployment: backend API + frontend (nginx) with persistent data.
+#
+#   docker compose up --build -d     # start (http://localhost:8080)
+#   docker compose down              # stop (data volume is kept)
+#   docker compose down -v           # stop and delete the SQLite case data
+#
+# Configuration comes from the environment or a git-ignored .env file next to this one
+# (see .env.example). Secrets are passed at run time and never built into images.
+name: auditgraph
+
+services:
+  backend:
+    build:
+      context: .
+      target: backend
+    image: auditgraph-backend:local
+    environment:
+      # Cases, reviews and AI investigations (SQLite), on the named volume below.
+      AUDITGRAPH_APPLICATION_DATABASE: /data/app/application.sqlite
+      # Optional DuckDB file to audit as "configured database", e.g.
+      # /data/financial/financial.duckdb (mounted read-only from AUDITGRAPH_FINANCIAL_DIR).
+      AUDITGRAPH_FINANCIAL_DATABASE: ${AUDITGRAPH_FINANCIAL_DATABASE:-}
+      AUDITGRAPH_RULES_PATH: ${AUDITGRAPH_RULES_PATH:-}
+      # AI investigator. Without a key, investigations return 503; nothing else changes.
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      AUDITGRAPH_LLM_MODEL: ${AUDITGRAPH_LLM_MODEL:-}
+      AUDITGRAPH_LLM_TIMEOUT_SECONDS: ${AUDITGRAPH_LLM_TIMEOUT_SECONDS:-}
+    volumes:
+      - app-data:/data/app
+      # "z" lets SELinux hosts (Fedora, RHEL) share the directory; others ignore it.
+      - ${AUDITGRAPH_FINANCIAL_DIR:-./data/processed}:/data/financial:ro,z
+    ports:
+      # API and its docs on the host loopback only.
+      - "127.0.0.1:${AUDITGRAPH_API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    image: auditgraph-frontend:local
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${AUDITGRAPH_WEB_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      # The nginx entrypoint renders its configuration here at start-up (as uid 101).
+      - type: tmpfs
+        target: /etc/nginx/conf.d
+        tmpfs:
+          mode: 0o1777
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  app-data:
