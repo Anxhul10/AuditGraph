@@ -138,11 +138,36 @@ context an unsupported claim is worse than no claim.
 
 The planned controls:
 
-1. **Read-only, approved tools.** The investigator can only call a fixed set of
-   read-only tools (e.g. fetch a finding, fetch an invoice by ID, list payments for a
-   vendor). It has no write access and cannot run arbitrary SQL.
-2. **Structured claims.** The investigator returns claims that reference specific
-   evidence (record IDs, amounts, dates), not free text alone.
+1. **Read-only, approved tools** (implemented in `src/agents/tools.py`; no model is
+   connected yet). The investigator can request only five allowlisted tools, by name with
+   JSON arguments: `get_finding`, `get_finding_evidence`, `get_related_transactions`,
+   `get_vendor_details` and `get_vendor_relationships`.
+   - Arguments are validated strictly (unknown fields, wrong types, malformed IDs and
+     out-of-range limits are refused).
+   - Tools run only fixed, parameterised `SELECT` statements; there is no SQL input and
+     no write path.
+   - Each tool set is scoped to one case's findings, the vendors they name, and vendors
+     one shared-identifier or similar-name link away. Out-of-scope and nonexistent
+     records get the same refusal.
+   - Setup fails if the analytical database holds any table beyond the detector inputs,
+     so ground truth can never be read.
+   - Results are JSON-ready, paged (at most 50 items per list, with totals), with
+     strings and whole results size-capped. Bank-account and tax-ID values are replaced
+     by stable references, and employee names are left out.
+2. **Structured claims** (Pydantic models in `src/agents/claims.py`). An
+   `InvestigatorResponse` names one finding and lists claims. Each claim has a type
+   (`record_fact`, `relationship`, `calculation` or `interpretation`), a statement, the
+   evidence and transaction IDs it cites, any numerical values (with unit, and the
+   source record and field for quoted values), and an explanation.
+   - Every response is fixed as `generated_by: ai_investigator` and
+     `verification_status: unverified`; a model cannot mark its output verified.
+   - Each claim gets a computed `support_status`. A factual claim citing nothing, or
+     quoting a value without its source record and field, is `unsupported`;
+     interpretations are never treated as fact and may not carry numbers.
+   - `recommended_action` is one of a closed list of review steps for the human
+     reviewer (for example `review_approval_records`). None changes a review status or
+     acts against a vendor or employee.
+   - Accusatory wording (such as "fraud" or "kickback") is rejected.
 3. **Deterministic verification.** A verifier written in ordinary code checks each claim
    against stored evidence. Claims that cannot be matched are flagged or removed before
    a reviewer sees them.
