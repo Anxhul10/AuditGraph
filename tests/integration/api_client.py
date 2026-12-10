@@ -16,6 +16,15 @@ with warnings.catch_warnings():
         message=r"Using `httpx` with `starlette.testclient` is deprecated",
         category=StarletteDeprecationWarning,
     )
-    from fastapi.testclient import TestClient
+    from fastapi.testclient import TestClient as _TestClient
+
+
+class TestClient(_TestClient):
+    """``TestClient`` addressing the API as ``http://localhost``, an allowed host."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        kwargs.setdefault("base_url", "http://localhost")
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+
 
 __all__ = ["TestClient"]

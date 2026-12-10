@@ -1,0 +1,47 @@
+# Serves the built React app and forwards /api/* to the backend container.
+# Rendered at start-up by the nginx image (envsubst): ${NGINX_LOCAL_RESOLVERS} is the
+# container network's DNS server, so "backend" is looked up again when that container
+# is recreated with a new address (a fixed upstream would keep the old one: HTTP 502).
+# Security headers are set once at server level; no location below uses add_header,
+# so they apply everywhere (nginx drops inherited add_header lines otherwise).
+resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    server_tokens off;
+    client_max_body_size 1m;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location /api/ {
+        set $backend_upstream http://backend:8000;
+        rewrite ^/api/(.*)$ /$1 break;
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # AI investigations wait for the LLM provider.
+        proxy_read_timeout 120s;
+    }
+
+    location /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    location / {
+        expires -1;
+        try_files $uri /index.html;
+    }
+}

@@ -59,7 +59,7 @@ approvers, and similar vendor names with corroborating identifiers or transactio
 | AI investigator | Gemini or Groq *(planned)* |
 | Frontend | React, TypeScript, Vite, ECharts *(planned)* |
 | Quality | pytest, pytest-cov, Ruff, GitHub Actions |
-| Packaging | uv, Docker and Docker Compose *(Docker planned)* |
+| Packaging | uv, Docker and Docker Compose |
 
 ## High-level architecture
 
@@ -105,7 +105,7 @@ checked by a deterministic verifier before they appear as facts in a report.
 | AI investigator and verifier | Done for one provider (Groq): read-only tools, structured claims, deterministic verifier, evidence-backed JSON/Markdown reports. Tested with a mocked model only |
 | FastAPI service | Done for current scope: audit runs, cases, reviews, investigations, reports, explorer and graph data; no authentication |
 | React frontend | Done for current scope: overview, findings explorer, vendor graph, case workspace; not yet in CI |
-| Docker / Docker Compose | Not started |
+| Docker / Docker Compose | Done: backend and nginx-served frontend with health checks and a persistent SQLite volume. Tested with Docker Compose v5 on Podman 5.8; images are not built in CI |
 
 Development-split results on synthetic data are in [docs/benchmark.md](docs/benchmark.md).
 They describe behaviour on AuditGraph's own generated data, not performance on real
@@ -211,6 +211,48 @@ npm run build
 ## Configuration
 
 Shared audit rule parameters live in [config/rules.yaml](config/rules.yaml). The ₹100,000
-approval threshold is defined there once. The planned data generator and split-payment
-detector will both read it from there, and a test fails if the value is hardcoded in
-`src/`.
+approval threshold is defined there once. The data generator and the split-payment
+detector both read it from there, and a test fails if the value is hardcoded in `src/`.
+
+## Running with Docker
+
+`docker compose` builds two images from the [Dockerfile](Dockerfile) and runs them with
+read-only filesystems, as non-root users, bound to `127.0.0.1` only:
+
+- **backend**: the FastAPI app on port 8000 (`/docs` for the API reference);
+- **frontend**: the built React app served by nginx on port 8080, which forwards
+  `/api/*` to the backend.
+
+Start, check and stop:
+
+```bash
+cp .env.example .env                   # optional: settings and the Groq key (never committed)
+docker compose up --build -d --wait    # build, start, and wait until both are healthy
+docker compose ps                      # both services should show "healthy"
+docker compose logs -f backend         # follow the API log
+docker compose down                    # stop; cases and reviews are kept
+docker compose down -v                 # stop and delete the case data volume
+```
+
+Then open http://localhost:8080.
+
+Data and configuration:
+
+- **Cases, reviews and investigations** (SQLite) live in the named volume
+  `auditgraph_app-data` and survive `down` / `up`. `down -v` deletes them.
+- **An analytical database** (optional) is mounted read-only from
+  `AUDITGRAPH_FINANCIAL_DIR` (default `./data/processed`) at `/data/financial`. To try it:
+
+  ```bash
+  uv run python scripts/build_analytical_database.py --seed 7 data/processed/financial.duckdb
+  AUDITGRAPH_FINANCIAL_DATABASE=/data/financial/financial.duckdb docker compose up -d --wait
+  ```
+
+- **Configuration** is read from the environment or `.env` (see [.env.example](.env.example)).
+  `GROQ_API_KEY` is passed to the running container only: it is never copied into an
+  image or used as a build argument, and `.dockerignore` keeps `.env` files out of the
+  build context.
+- **Health checks**: the backend checks `GET /health`; the frontend checks nginx's
+  `/healthz`. The frontend starts only once the backend is healthy.
+- To reach the API from another machine, set `AUDITGRAPH_ALLOWED_HOSTS` (see
+  [docs/security.md](docs/security.md)) and change the port bindings.

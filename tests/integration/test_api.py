@@ -340,3 +340,38 @@ def test_endpoint_refuses_a_generated_request_without_seed_even_if_unvalidated()
         run_audit_endpoint(unvalidated, ApiSettings(), load_rules())
 
     assert excinfo.value.status_code == 422
+
+
+def test_unreadable_database_file_is_service_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "locked.duckdb"
+    path.write_bytes(b"")
+
+    def denied(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(audit_routes.AnalyticalDatabase, "open", denied)
+    client = TestClient(
+        create_app(ApiSettings(financial_database=path)), raise_server_exceptions=False
+    )
+
+    audit = client.post("/audit/runs", json={"source": "database"})
+    graph = client.get("/graph/vendor-relationships", params={"source": "database"})
+
+    for response in (audit, graph):
+        assert response.status_code == 503
+        assert response.json() == {"detail": "the configured analytical database is not available"}
+        assert str(tmp_path) not in response.text
+
+
+def test_corrupt_database_file_is_service_unavailable(tmp_path: Path) -> None:
+    path = tmp_path / "corrupt.duckdb"
+    path.write_bytes(b"this is not a duckdb file" * 100)
+    client = TestClient(
+        create_app(ApiSettings(financial_database=path)), raise_server_exceptions=False
+    )
+
+    response = client.post("/audit/runs", json={"source": "database"})
+
+    assert response.status_code == 503

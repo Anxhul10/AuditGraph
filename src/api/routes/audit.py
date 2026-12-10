@@ -4,8 +4,12 @@ For a generated dataset only the detector tables are used; the generator's groun
 is discarded inside ``_audit_generated`` and never leaves it.
 """
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated, Any
 
+import duckdb
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.api.schemas.audit import (
@@ -23,6 +27,7 @@ from src.generate.generator import GeneratorConfig, generate_dataset
 from src.ingestion.validation import detector_tables_from
 from src.storage.analytical_db import AnalyticalDatabase
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/audit", tags=["audit"])
 
 # Dataset sizes offered by the API. "small" keeps a request to about a second.
@@ -62,18 +67,34 @@ def audit_generated_dataset(seed: int, size: DatasetSize, rules: RulesConfig) ->
     return run_audit_on_tables(tables, rules)
 
 
-def audit_configured_database(settings: ApiSettings, rules: RulesConfig) -> AuditRunResult:
+UNAVAILABLE_DATABASE = "the configured analytical database is not available"
+
+
+@contextmanager
+def open_configured_database(settings: ApiSettings) -> Iterator[AnalyticalDatabase]:
+    """The configured analytical database, opened read-only.
+
+    409 if none is configured; 503 if it is missing or cannot be opened (for example
+    unreadable). The path is never included in a response.
+    """
     if settings.financial_database is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="no analytical database is configured for this server",
         )
     if not settings.financial_database.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="the configured analytical database is not available",
-        )
-    with AnalyticalDatabase.open(settings.financial_database, read_only=True) as database:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, UNAVAILABLE_DATABASE)
+    try:
+        database = AnalyticalDatabase.open(settings.financial_database, read_only=True)
+    except (OSError, duckdb.Error) as error:
+        logger.warning("cannot open the configured analytical database (%s)", type(error).__name__)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, UNAVAILABLE_DATABASE) from error
+    with database:
+        yield database
+
+
+def audit_configured_database(settings: ApiSettings, rules: RulesConfig) -> AuditRunResult:
+    with open_configured_database(settings) as database:
         return run_audit(database, rules)
 
 

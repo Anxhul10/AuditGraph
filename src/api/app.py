@@ -18,6 +18,7 @@ from src.agents.llm import LLMClient, client_from_environment
 from src.agents.tools import InvestigationContextError
 from src.agents.verifier import VerifierContextError
 from src.api.routes import audit, cases, explore, health, investigations
+from src.api.security import install_security
 from src.api.settings import ApiSettings
 from src.audit.dataset import DatasetContextError
 from src.audit.engine import AuditConsistencyError, RuleExecutionError
@@ -94,6 +95,7 @@ def create_app(
     )
     application.state.settings = settings or ApiSettings()
     application.state.llm_client_factory = llm_client_factory
+    install_security(application, application.state.settings.allowed_hosts)
     application.include_router(health.router)
     application.include_router(audit.router)
     application.include_router(cases.router)

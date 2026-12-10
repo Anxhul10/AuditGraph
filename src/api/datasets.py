@@ -13,7 +13,7 @@ from typing import Annotated
 from fastapi import HTTPException, Query, status
 from pydantic import ValidationError
 
-from src.api.routes.audit import SIZE_SETTINGS
+from src.api.routes.audit import SIZE_SETTINGS, open_configured_database
 from src.api.schemas.audit import AuditRunRequest, DatasetSize, DatasetSource
 from src.api.settings import ApiSettings
 from src.generate.generator import GeneratorConfig, generate_dataset
@@ -35,16 +35,7 @@ def open_dataset(reference: AuditRunRequest, settings: ApiSettings) -> Iterator[
             database.load_tables(tables)
             yield database
         return
-    if settings.financial_database is None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "no analytical database is configured for this server"
-        )
-    if not settings.financial_database.is_file():
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "the configured analytical database is not available",
-        )
-    with AnalyticalDatabase.open(settings.financial_database, read_only=True) as database:
+    with open_configured_database(settings) as database:
         yield database
 
 
